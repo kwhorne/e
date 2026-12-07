@@ -190,12 +190,7 @@ impl AppState {
         if !abs.is_file() {
             return;
         }
-        let uri = format!("file://{}", abs.display());
-        self.jump_to(
-            &uri,
-            hit.line.unwrap_or(1).max(1),
-            hit.col.unwrap_or(1).max(1),
-        );
+        self.jump_to_line(&abs, hit.line.unwrap_or(1), hit.col.unwrap_or(1));
     }
 
     /// Send the active editor selection (or caret line) to the agent as a

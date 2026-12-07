@@ -298,8 +298,11 @@ impl AppState {
     }
 
     /// Focus a buffer in the currently focused pane (e.g. clicking a tab).
+    /// Make `id` the focused pane's tab and give its editor the keyboard,
+    /// also when it already was the tab (the terminal or a panel had it).
     pub fn focus_buffer(&self, id: u64) {
         self.focused_active().set(Some(id));
+        self.editor.focus_pulse.update(|n| *n += 1);
     }
 
     pub fn is_pinned(&self, id: u64) -> bool {
@@ -1015,10 +1018,13 @@ impl AppState {
             .with(|bs| bs.iter().find(|b| b.id == active).cloned())
     }
 
-    /// Strip trailing whitespace and ensure a final newline in a buffer.
+    /// Strip trailing whitespace and, unless `.editorconfig` says
+    /// `insert_final_newline = false`, end the buffer with a newline — the
+    /// file's own (`\r\n` in a CRLF file).
     pub(crate) fn trim_buffer(buf: &Buffer) {
         let text = buf.doc.text().to_string();
         let (edits, needs_newline) = trailing_trim_edits(&text);
+        let needs_newline = needs_newline && buf.editorconfig.insert_final_newline != Some(false);
         if edits.is_empty() && !needs_newline {
             return;
         }
@@ -1027,7 +1033,7 @@ impl AppState {
             .map(|(s, e)| (s, e, String::new()))
             .collect();
         if needs_newline {
-            batch.push((text.len(), text.len(), "\n".to_string()));
+            batch.push((text.len(), text.len(), line_ending_of(&text).to_string()));
         }
         apply_batch(&buf.doc, batch, EditType::Delete);
     }
@@ -1087,7 +1093,7 @@ impl AppState {
                 let len = t.len();
                 buf.doc.edit_single(
                     Selection::caret(len),
-                    "\n",
+                    line_ending_of(&t),
                     floem::views::editor::core::editor::EditType::InsertChars,
                 );
             }
@@ -1159,5 +1165,13 @@ impl AppState {
             return true;
         }
         false
+    }
+}
+
+/// The line ending `text` uses: `\r\n` once its first line ends so.
+fn line_ending_of(text: &str) -> &'static str {
+    match text.find('\n') {
+        Some(i) if i > 0 && text.as_bytes()[i - 1] == b'\r' => "\r\n",
+        _ => "\n",
     }
 }

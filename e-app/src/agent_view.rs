@@ -66,7 +66,7 @@ fn agent_header(state: AppState) -> impl IntoView {
     };
 
     let restart = icon_btn("⟳").on_click_stop(move |_| state.restart_agent());
-    let close = icon_btn("×").on_click_stop(move |_| state.agent.open.set(false));
+    let close = icon_btn("×").on_click_stop(move |_| state.close_agent());
 
     let spacer = empty().style(|s| s.flex_grow(1.0_f32));
 

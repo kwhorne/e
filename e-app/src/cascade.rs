@@ -561,7 +561,7 @@ fn header(state: AppState) -> impl IntoView {
             .entry(MenuItem::new("Settings…  (⌘,)").action(move || state.open_settings()))
     });
 
-    let close = icon_button("✕").on_click_stop(move |_| state.agent.open.set(false));
+    let close = icon_button("✕").on_click_stop(move |_| state.close_agent());
     let spacer = empty().style(|s| s.flex_grow(1.0_f32));
 
     stack((tab, spacer, new_session, history, more, close)).style(|s| {

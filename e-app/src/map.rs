@@ -215,7 +215,7 @@ pub fn laravel_map(state: AppState) -> impl IntoView {
             let ctrl = card(ctrl_label, true, true).on_click_stop(move |_| {
                 if let Some(data) = state.project.laravel.get_untracked() {
                     if let Some((p, l, c)) = laravel::navigate(&data, Helper::Route, &route_name) {
-                        state.jump_to(&format!("file://{}", p.display()), l, c);
+                        state.jump_to(&e_lsp::path_to_uri(&p), l, c);
                     }
                 }
             });

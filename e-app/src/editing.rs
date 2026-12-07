@@ -319,7 +319,7 @@ impl AppState {
         } else {
             text.len()
         };
-        let offset = (line_start + col.saturating_sub(1)).min(line_end);
+        let offset = column_offset(&text, line_start, line_end, col);
         editor.cursor.set(Cursor::new(
             CursorMode::Insert(Selection::caret(offset)),
             None,
@@ -408,4 +408,30 @@ pub fn goto_bar(state: AppState) -> impl floem::IntoView {
             }
         })
         .on_click_stop(move |_| state.close_goto_line())
+}
+
+/// The byte offset of 1-based column `col` (in characters) on the line
+/// `start..end` of `text`: past its end, its end (before a `\r`). Never
+/// inside a character — counting `col` in bytes put the caret inside an `ø`,
+/// and the next edit panicked.
+pub(crate) fn column_offset(text: &str, start: usize, end: usize, col: usize) -> usize {
+    let line = &text[start..end];
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    line.char_indices()
+        .nth(col.saturating_sub(1))
+        .map_or(start + line.len(), |(i, _)| start + i)
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::column_offset;
+
+    #[test]
+    fn a_column_counts_characters() {
+        let text = "blåbær\r\nx";
+        assert_eq!(column_offset(text, 0, 9, 4), 4);
+        assert_eq!(column_offset(text, 0, 9, 6), 7);
+        assert_eq!(column_offset(text, 0, 9, 99), 8);
+        assert_eq!(column_offset(text, 0, 9, 1), 0);
+    }
 }

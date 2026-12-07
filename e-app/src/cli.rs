@@ -72,7 +72,9 @@ pub fn hand_to_running(cli: &Cli) -> Option<i32> {
     };
     let cwd = std::env::current_dir().ok()?;
     let abs = cwd.join(path);
-    if !abs.is_file() {
+    // A folder opens as a project of its own; a file that doesn't exist yet
+    // is one to write (its folder must be there).
+    if !crate::editor_wait::editable(&abs) {
         if cli.wait {
             eprintln!("e: {} is not a file", abs.display());
             return Some(1);

@@ -177,7 +177,7 @@ pub fn palette(state: AppState) -> impl IntoView {
                             label: h.text,
                             detail: format!("{rel}:{}", h.line + 1),
                             action: Action::Goto {
-                                uri: format!("file://{}", h.path.display()),
+                                uri: e_lsp::path_to_uri(&h.path),
                                 line: h.line,
                                 col: h.col,
                             },

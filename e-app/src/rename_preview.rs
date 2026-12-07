@@ -116,7 +116,14 @@ fn offset_of(text: &str, starts: &[usize], line: u32, character: u32) -> Option<
     let start = *starts.get(line as usize)?;
     let rest = &text[start..];
     let line_text = rest.split('\n').next().unwrap_or("");
-    Some(start + (character as usize).min(line_text.len()))
+    // Back to a character's start: a position counted another way (a file
+    // read from disk the server sees differently) must not cut an `ø` in two
+    // and panic the slice after it.
+    let mut at = (character as usize).min(line_text.len());
+    while !line_text.is_char_boundary(at) {
+        at -= 1;
+    }
+    Some(start + at)
 }
 
 /// Apply a file's edits to its text.
@@ -438,6 +445,14 @@ mod tests {
         let p = plan("old", "new", &[], reader(vec![]));
         assert!(p.is_empty());
         assert_eq!(p.site_count(), 0);
+    }
+
+    #[test]
+    fn a_position_inside_a_character_is_moved_to_its_start() {
+        let text = "blåbær\n";
+        let starts = line_starts(text);
+        assert_eq!(offset_of(text, &starts, 0, 3), Some(2));
+        assert_eq!(apply_edits(text, &[edit(0, 3, 4, "x")]), "blxbær\n");
     }
 
     #[test]

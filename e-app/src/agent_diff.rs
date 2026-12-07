@@ -100,7 +100,7 @@ impl AppState {
         let line = std::fs::read_to_string(&abs)
             .map(|text| line_in(&text, lines))
             .unwrap_or(1);
-        self.jump_to(&format!("file://{}", abs.display()), line, 1);
+        self.jump_to_line(&abs, line, 1);
     }
 }
 

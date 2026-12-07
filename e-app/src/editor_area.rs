@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use floem::event::{Event, EventListener, EventPropagation};
+use floem::event::{EventListener, EventPropagation};
 use floem::reactive::{RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::editor::command::{Command, CommandExecuted};
 use floem::views::editor::core::buffer::rope_text::RopeText;
@@ -459,6 +459,7 @@ fn pane(state: AppState, pane_idx: u8) -> impl IntoView {
             {
                 let editor_handle = editor_handle.clone();
                 floem::reactive::create_effect(move |_| {
+                    let _ = state.editor.focus_pulse.get();
                     let vid = editor_handle.editor_view_id.get();
                     // Only the focused pane's editor takes the keyboard: with
                     // the same file in both panes, both are "active", and the
@@ -502,17 +503,8 @@ fn pane(state: AppState, pane_idx: u8) -> impl IntoView {
                     state.editor.focused.set(pane_idx);
                     EventPropagation::Continue
                 })
-                // Alt-click toggles a breakpoint on the clicked line (the caret
-                // lands there first). Floem's built-in gutter isn't clickable,
-                // so this is the in-editor way to set breakpoints by mouse.
-                .on_event(EventListener::PointerUp, move |evt| {
-                    if let Event::PointerUp(pe) = evt {
-                        if pe.modifiers.alt() {
-                            state.debug_toggle_breakpoint();
-                        }
-                    }
-                    EventPropagation::Continue
-                })
+                // ⌥-click adds a cursor; a breakpoint is a click left of the
+                // line number (the gutter) or F9. ⌥-click did both.
                 .style(move |s| {
                     if active_sig.get() == Some(id) {
                         s.size_full()
@@ -601,6 +593,9 @@ pub struct EditorArea {
     pub split: floem::reactive::RwSignal<bool>,
     /// Which pane has focus (0 or 1).
     pub focused: floem::reactive::RwSignal<u8>,
+    /// Bumped to give the active editor the keyboard again when its tab was
+    /// already active (`e --wait` from the terminal, a panel closed).
+    pub focus_pulse: floem::reactive::RwSignal<u64>,
     /// Timestamp (ms since epoch) of the last edit, for idle auto-save.
     pub last_edit: floem::reactive::RwSignal<u128>,
     /// Markdown reading-mode preview toggle.

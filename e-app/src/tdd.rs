@@ -222,7 +222,7 @@ pub fn tdd_panel(state: AppState) -> impl IntoView {
             .on_click_stop(move |_| {
                 if let Some((file, line)) = target.clone() {
                     // JUnit lines are 1-based; the editor counts from zero.
-                    let uri = format!("file://{}", file.display());
+                    let uri = e_lsp::path_to_uri(&file);
                     state.jump_to(&uri, (line as usize).saturating_sub(1), 0);
                     state.tests.open.set(false);
                 }

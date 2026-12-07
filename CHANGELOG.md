@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Saving keeps a CRLF file CRLF.** Trimming trailing whitespace took the
+  `\r` of every line, so ⌘S turned a Windows file into LF. The final newline
+  added is the file's own, and `insert_final_newline = false` in
+  `.editorconfig` is now respected by the trim too.
+- **Lines and columns from links land where they say.** `e --wait file`, the
+  file links in agent and terminal output, review's "open file" and the diff
+  in an agent card put the caret a line and a column too far; paths with `#`,
+  `?` or `%` in them now open too.
+- **`e --wait` for a new file** (`e --wait notes.md`) opens it empty instead of
+  refusing. A file that was already open (the last commit's
+  `COMMIT_EDITMSG`) is read again from disk, and the editor takes the keyboard
+  from the terminal even when its tab was already the active one.
+- **The agent panel gives the keyboard back.** Closing it returns focus to the
+  editor, and opening it no longer takes the focus from a palette or dialog
+  opened in the meantime.
+- **Norwegian and other non-ASCII text:**
+  - Go to line with a column on a line with `æ`, `ø` or `å` could put the
+    caret inside a character, and the next edit crashed.
+  - Copy and cut in text fields copied the wrong part of a selection with
+    such letters; paste over a selection put the cursor in the wrong place.
+  - Find with *Match case* off now finds `Ø` for `ø`, and *Whole word* no
+    longer matches `foo` in `blåfoo`.
+  - A rename preview no longer crashes on a position inside a character.
+- **⌘/, ⌘[ ⌘] and ⌃⇧- on a Norwegian Mac.** A shortcut named by its symbol
+  now works however the layout types it: ⌘⇧7 is ⌘/ (toggle comment), ⌘⌥8 is
+  ⌘[ (outdent), ⌃⇧- (⌃_) goes forward.
+- **⌥-click only adds a cursor.** It also toggled a breakpoint; breakpoints
+  are a click left of the line number, or F9.
+
 ## [0.31.2] - 2026-12-07
 
 ### Fixed

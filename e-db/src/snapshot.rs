@@ -237,16 +237,30 @@ pub fn take_snapshot(config: &DbConfig, root: &Path) -> Result<PathBuf, String> 
         dest = dir.join(format!("{stamp}-{n}.{ext}"));
         n += 1;
     }
+    // The dump streams straight into a file beside the snapshot, renamed
+    // into place once the tool succeeds: a dump of several gigabytes never
+    // sits in memory, and a failed one leaves no half snapshot to restore.
     let dump = |program: &str, args: Vec<String>, env: (&str, &str)| {
-        let out = std::process::Command::new(program)
+        let partial = partial_path(&dest);
+        let file = std::fs::File::create(&partial).map_err(|e| e.to_string())?;
+        let result = std::process::Command::new(program)
             .env(env.0, env.1)
             .args(args)
+            .stdout(file)
+            .stderr(std::process::Stdio::piped())
             .output()
-            .map_err(|e| format!("{program}: {e}"))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            .map_err(|e| format!("{program}: {e}"))
+            .and_then(|out| {
+                if out.status.success() {
+                    std::fs::rename(&partial, &dest).map_err(|e| e.to_string())
+                } else {
+                    Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+                }
+            });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&partial);
         }
-        std::fs::write(&dest, out.stdout).map_err(|e| e.to_string())
+        result
     };
     match engine_family(&config.engine) {
         "sqlite" => {
@@ -274,6 +288,13 @@ pub fn take_snapshot(config: &DbConfig, root: &Path) -> Result<PathBuf, String> 
         other => return Err(format!("snapshots aren't supported for {other}")),
     }
     Ok(dest)
+}
+
+/// Where a dump is written until it is complete. Its name doesn't parse
+/// as a snapshot's, so it is never listed.
+fn partial_path(dest: &Path) -> PathBuf {
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    dest.with_file_name(format!(".{name}.partial"))
 }
 
 /// `config`'s snapshots under `root`, newest first.
@@ -317,17 +338,27 @@ fn run_sql_file(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("{program}: {e}"))?;
+    // stderr is read on a thread of its own while the dump is fed in: a
+    // tool that reports an error per statement fills the pipe, stops
+    // reading its input until someone drains it, and both sides wait for
+    // good.
+    let stderr = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut err, &mut buf);
+            buf
+        })
+    });
     if let Some(mut stdin) = child.stdin.take() {
         // A write error is the tool having stopped; its stderr says why.
         let _ = stdin
             .write_all(prefix.as_bytes())
             .and_then(|_| std::io::copy(&mut input, &mut stdin).map(|_| ()));
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("{program}: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    let status = child.wait().map_err(|e| format!("{program}: {e}"))?;
+    let err = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+    if !status.success() {
+        return Err(String::from_utf8_lossy(&err).trim().to_string());
     }
     Ok(())
 }
@@ -573,5 +604,51 @@ mod tests {
         assert!(restore_snapshot(&c, &snap).is_err());
         assert!(take_snapshot(&c, &dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tool that answers every line of its input on stderr — `mysql`
+    /// with an error per statement — fills the pipe long before a large
+    /// dump is in. Fed and drained at once, the restore ends with its error.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_that_complains_a_lot_does_not_hang() {
+        let dir = scratch("chatty");
+        let file = dir.join("big.sql");
+        std::fs::write(
+            &file,
+            "SELECT 1; -- an error for this line\n".repeat(40_000),
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let f = file.clone();
+        std::thread::spawn(move || {
+            let r = run_sql_file(
+                "sh",
+                &["-c".into(), "cat >&2; exit 1".into()],
+                ("E_TEST", "1"),
+                "",
+                &f,
+            );
+            let _ = tx.send(r);
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the restore finished instead of waiting on a full pipe");
+        let err = r.unwrap_err();
+        assert!(
+            err.starts_with("SELECT 1;"),
+            "{}",
+            &err[..40.min(err.len())]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_dump_in_progress_is_not_a_snapshot() {
+        let dest = Path::new("/x/1700000000.sql");
+        let partial = partial_path(dest);
+        assert_eq!(partial, Path::new("/x/.1700000000.sql.partial"));
+        let stem = partial.file_stem().unwrap().to_string_lossy().into_owned();
+        assert!(stem.split('-').next().unwrap().parse::<u64>().is_err());
     }
 }

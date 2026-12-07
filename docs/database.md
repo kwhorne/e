@@ -230,7 +230,8 @@ The label drives the safety rails:
   A **Log** button shows the session's writes with an **Undo** where a reverse
   statement can be generated: an edit's old value set back, an insert
   deleted again, and a deleted row inserted again as it was read (not for
-  tables with binary columns, which the grid shows only as their size).
+  tables with binary values over 64 bytes, which the grid shows only as their
+  size and a hash).
 - **Conflicts:** Submit first reads each edited and deleted row again, in the
   same transaction, and checks that the edited cells still hold the values
   you read (compared as the grid showed them), and that a row to delete is

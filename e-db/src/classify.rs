@@ -33,6 +33,8 @@ pub(crate) enum Tok {
     /// A `'…'` string or `$$ … $$` body. Only [`spans`] gives these; the
     /// rules here never see them.
     Str,
+    /// A comment. Only [`opaque`] asks for these.
+    Comment,
 }
 
 #[derive(Clone, Copy)]
@@ -70,6 +72,41 @@ pub(crate) const STANDARD: Dialect = Dialect {
 /// in every string, while `#` is still XOR. Neither of the other readings
 /// is that server's: MySQL's takes `#` for a comment, the standard one
 /// `\'` for the end of a string. Each hid a statement the server ran.
+/// SQLite: `'…'` strings with doubled quotes only, `--` and `/* */`
+/// comments that end at the first `*/` (they don't nest), nothing else.
+/// (`mysql_comments` also reads `/*! … */` as SQL, which SQLite doesn't;
+/// no one writes that for SQLite.)
+pub(crate) const SQLITE: Dialect = Dialect {
+    backslash_escapes: false,
+    hash_comments: false,
+    mysql_comments: true,
+    dollar_quotes: false,
+    escape_strings: false,
+};
+
+/// How `engine`'s server reads a script — for splitting it into
+/// statements and finding its `:params`, where one reading has to be
+/// picked. (Whether a statement writes is asked of every reading.)
+pub(crate) fn dialect_for(engine: &str) -> Dialect {
+    match engine {
+        "postgres" | "postgresql" | "pgsql" => STANDARD,
+        "sqlite" => SQLITE,
+        // MySQL, MariaDB and ClickHouse: `\` escapes, `#` comments.
+        _ => MYSQLISH,
+    }
+}
+
+/// The byte ranges of `sql` that are text, not SQL: strings, quoted names
+/// and comments. A `;` or a `:name` in one is not a statement end or a
+/// parameter.
+pub(crate) fn opaque(sql: &str, d: Dialect) -> Vec<std::ops::Range<usize>> {
+    scan(sql, d, true)
+        .into_iter()
+        .filter(|(t, _)| matches!(t, Tok::Str | Tok::Quoted(_) | Tok::Comment))
+        .map(|(_, r)| r)
+        .collect()
+}
+
 pub(crate) const BACKSLASH_POSTGRES: Dialect = Dialect {
     backslash_escapes: true,
     hash_comments: false,
@@ -106,6 +143,11 @@ fn tokens(sql: &str, d: Dialect) -> Vec<Tok> {
 /// The tokens with where each one is in `sql`, as a byte range (a quoted
 /// name's includes its quotes).
 pub(crate) fn spans(sql: &str, d: Dialect) -> Vec<(Tok, std::ops::Range<usize>)> {
+    scan(sql, d, false)
+}
+
+/// [`spans`], with the comments too when `comments`.
+fn scan(sql: &str, d: Dialect, comments: bool) -> Vec<(Tok, std::ops::Range<usize>)> {
     let chars: Vec<char> = sql.chars().collect();
     // The byte offset of each char, and of the end.
     let at: Vec<usize> = sql
@@ -184,13 +226,21 @@ pub(crate) fn spans(sql: &str, d: Dialect) -> Vec<(Tok, std::ops::Range<usize>)>
             // (MySQL wants a space after `--`; both readings take `--x` for a
             // comment anyway, as every other engine does.)
             '-' if next == Some('-') => {
+                let start = i;
                 while i < chars.len() && chars[i] != '\n' {
                     i += 1;
                 }
+                if comments {
+                    out.push((Tok::Comment, byte(start)..byte(i)));
+                }
             }
             '#' if d.hash_comments => {
+                let start = i;
                 while i < chars.len() && chars[i] != '\n' {
                     i += 1;
+                }
+                if comments {
+                    out.push((Tok::Comment, byte(start)..byte(i)));
                 }
             }
             // MySQL runs the body of `/*! … */` (and hints in `/*+ … */` are
@@ -198,6 +248,7 @@ pub(crate) fn spans(sql: &str, d: Dialect) -> Vec<(Tok, std::ops::Range<usize>)>
             '/' if next == Some('*')
                 && !(d.mysql_comments && matches!(chars.get(i + 2), Some('!') | Some('+'))) =>
             {
+                let start = i;
                 i += 2;
                 let mut depth = 1;
                 while i < chars.len() {
@@ -214,6 +265,9 @@ pub(crate) fn spans(sql: &str, d: Dialect) -> Vec<(Tok, std::ops::Range<usize>)>
                     } else {
                         i += 1;
                     }
+                }
+                if comments {
+                    out.push((Tok::Comment, byte(start)..byte(i)));
                 }
             }
             '(' => {

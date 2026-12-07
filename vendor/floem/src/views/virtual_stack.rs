@@ -257,6 +257,10 @@ where
                 };
                 before_size = item_size * (start.min(total_len)) as f64;
 
+                // (e) Scrolled past the end of a list that just got shorter
+                // (a five-row result after a long page): `start` is beyond
+                // `end`, and an empty range is what's in view, not a panic.
+                start = start.min(end);
                 for item in items_vector.slice(start..end) {
                     items.push(item);
                 }
@@ -309,6 +313,10 @@ where
                 };
                 before_size = item_size * (start.min(total_len)) as f64;
 
+                // (e) Scrolled past the end of a list that just got shorter
+                // (a five-row result after a long page): `start` is beyond
+                // `end`, and an empty range is what's in view, not a panic.
+                start = start.min(end);
                 for item in items_vector.slice(start..end) {
                     items.push(item);
                 }

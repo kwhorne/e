@@ -57,19 +57,36 @@ pub struct StatusEntry {
 }
 
 impl StatusEntry {
+    /// Unmerged — a conflict a merge, rebase or stash pop left: `DD`, `AU`,
+    /// `UD`, `UA`, `DU`, `AA` or `UU`. Neither staged nor a plain change.
+    pub fn is_conflicted(&self) -> bool {
+        matches!(
+            (self.index, self.worktree),
+            ('D', 'D')
+                | ('A', 'U')
+                | ('U', 'D')
+                | ('U', 'A')
+                | ('D', 'U')
+                | ('A', 'A')
+                | ('U', 'U')
+        )
+    }
     pub fn is_staged(&self) -> bool {
-        self.index != ' ' && self.index != '?'
+        self.index != ' ' && self.index != '?' && !self.is_conflicted()
     }
     pub fn is_unstaged(&self) -> bool {
-        self.worktree != ' '
+        self.worktree != ' ' && !self.is_conflicted()
     }
     pub fn is_untracked(&self) -> bool {
         self.index == '?' && self.worktree == '?'
     }
-    /// A single-letter badge for the UI.
+    /// A single-letter badge for the UI: `U` untracked, `!` a conflict, else
+    /// git's own letter.
     pub fn badge(&self) -> char {
         if self.is_untracked() {
             'U'
+        } else if self.is_conflicted() {
+            '!'
         } else if self.is_staged() {
             self.index
         } else {
@@ -221,21 +238,28 @@ fn parse_worktrees(out: &str) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// Local branch names, current branch first.
+/// Local branch names, in git's order.
 pub fn branches(root: &Path) -> Vec<String> {
     let out = match Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["branch", "--format=%(refname:short)"])
+        .args(["branch", "--format=%(refname)"])
         .output()
     {
         Ok(o) if o.status.success() => o,
         _ => return Vec::new(),
     };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
+    parse_branches(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The `refs/heads/` names in `git branch --format=%(refname)`. On a
+/// detached HEAD git lists `(HEAD detached at 1a2b3c4)` among them too, which
+/// isn't a branch: checking it out failed.
+fn parse_branches(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| l.trim().strip_prefix("refs/heads/"))
         .filter(|l| !l.is_empty())
+        .map(str::to_string)
         .collect()
 }
 
@@ -406,7 +430,9 @@ pub fn pull(root: &Path) -> Result<(), String> {
     run_git(root, &["pull", "--ff-only"])
 }
 
-/// Discard work-tree changes for a single file (`git checkout -- <path>`).
+/// Discard work-tree changes for a single file (`git checkout -- <path>`):
+/// back to what is staged, or to HEAD. Not for an untracked file, which git
+/// has no copy of — that one is deleted instead (see the app's discard).
 pub fn discard(root: &Path, path: &str) -> Result<(), String> {
     run_git(root, &["checkout", "--", path])
 }
@@ -1319,6 +1345,40 @@ mod tests {
         // Lines added at the end of a file.
         let h = hunk_at("a\n", "a\nb\n", 1).unwrap();
         assert_eq!(apply_hunk("a\n", "a\nb\n", &h), "a\nb\n");
+    }
+
+    #[test]
+    fn a_detached_head_is_not_a_branch() {
+        let out = "(HEAD detached at 84ff7f6)\nrefs/heads/main\nrefs/heads/feat/x\n";
+        assert_eq!(super::parse_branches(out), vec!["main", "feat/x"]);
+    }
+
+    #[test]
+    fn conflicts_are_neither_staged_nor_changes() {
+        let e = |x: char, y: char| super::StatusEntry {
+            path: "a".into(),
+            index: x,
+            worktree: y,
+        };
+        for (x, y) in [
+            ('U', 'U'),
+            ('A', 'A'),
+            ('D', 'D'),
+            ('A', 'U'),
+            ('U', 'D'),
+            ('U', 'A'),
+            ('D', 'U'),
+        ] {
+            let c = e(x, y);
+            assert!(c.is_conflicted(), "{x}{y}");
+            assert!(!c.is_staged() && !c.is_unstaged(), "{x}{y}");
+            assert_eq!(c.badge(), '!');
+        }
+        let u = e('?', '?');
+        assert!(!u.is_conflicted() && u.is_unstaged() && !u.is_staged());
+        assert_eq!(u.badge(), 'U');
+        let m = e('M', 'M');
+        assert!(!m.is_conflicted() && m.is_staged() && m.is_unstaged());
     }
 
     #[test]

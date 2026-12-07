@@ -28,10 +28,13 @@ pub fn diff_view(state: AppState) -> impl IntoView {
             let Some(buf) = state.active_buffer() else {
                 return empty().into_any();
             };
-            let Some(path) = buf.file.path.clone() else {
+            if buf.file.path.is_none() {
                 return empty().into_any();
-            };
-            let head = git::head_text(&path).unwrap_or_default();
+            }
+            // HEAD's copy as the buffer cached it in the background, not a
+            // `git show` on the UI thread on every keystroke. Its arrival
+            // bumps `cache_rev`, which redraws this.
+            let head = buf.head_text.borrow().clone().unwrap_or_default();
             let current = buf.doc.text().to_string();
             let lines = git::diff(&head, &current);
 

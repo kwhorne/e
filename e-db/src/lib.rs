@@ -2308,7 +2308,62 @@ fn sqlite_cell(v: rusqlite::types::ValueRef<'_>) -> Option<String> {
         Integer(n) => Some(n.to_string()),
         Real(f) => Some(f.to_string()),
         Text(t) => Some(String::from_utf8_lossy(t).to_string()),
-        Blob(b) => Some(format!("<{} bytes>", b.len())),
+        Blob(b) => Some(binary_cell(b)),
+    }
+}
+
+/// Binary values up to this many bytes are shown whole.
+const BINARY_SHOWN: usize = 64;
+
+/// How the grid shows a binary value: `\x` and its bytes in hex, the way
+/// PostgreSQL shows `bytea`. A 16-byte UUID reads whole, and a key or an
+/// edit holding one is written back as those bytes (see [`sql_value`]).
+/// A longer one is its length and a hash of its content — not something to
+/// write back, but different whenever the content is, so the optimistic
+/// lock still notices a change. (It used to be `<16 bytes>` for every
+/// 16-byte value, and lossy UTF-8 in MySQL.)
+pub fn binary_cell(b: &[u8]) -> String {
+    use std::fmt::Write;
+    if b.len() <= BINARY_SHOWN {
+        let mut s = String::with_capacity(2 + 2 * b.len());
+        s.push_str("\\x");
+        for byte in b {
+            let _ = write!(s, "{byte:02x}");
+        }
+        s
+    } else {
+        // FNV-1a, 64-bit: stable, and enough to tell two contents apart.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in b {
+            h ^= *byte as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("<{} bytes · {h:016x}>", b.len())
+    }
+}
+
+/// Whether `s` is a binary value too long to show (see [`binary_cell`]),
+/// which can't be written back.
+pub fn is_opaque_binary(s: &str) -> bool {
+    s.starts_with('<') && s.ends_with('>') && s.contains(" bytes · ")
+}
+
+/// The bytes of a `\x…` value as [`binary_cell`] shows it.
+fn hex_cell(s: &str) -> Option<&str> {
+    let hex = s.strip_prefix("\\x")?;
+    (hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
+/// A cell value as a literal to write or match it with: a `\x…` binary
+/// value as the bytes it stands for in MySQL and SQLite (`X'…'`) — where a
+/// string would be compared as its text and match nothing. PostgreSQL reads
+/// `'\x…'` as `bytea` itself.
+fn sql_value(engine: &str, v: &str) -> String {
+    match (engine, hex_cell(v)) {
+        ("postgres" | "postgresql" | "pgsql" | "clickhouse" | "ch", _) | (_, None) => {
+            quote_literal(engine, v)
+        }
+        (_, Some(hex)) => format!("X'{hex}'"),
     }
 }
 
@@ -2369,7 +2424,7 @@ pub fn update_cell(
 /// A scalar SQL literal: quoted+escaped string, or NULL.
 fn sql_literal(engine: &str, v: Option<&str>) -> String {
     match v {
-        Some(v) => quote_literal(engine, v),
+        Some(v) => sql_value(engine, v),
         None => "NULL".to_string(),
     }
 }
@@ -2378,7 +2433,7 @@ fn sql_literal(engine: &str, v: Option<&str>) -> String {
 fn pk_conds(engine: &str, pk: &[(String, Option<String>)]) -> String {
     pk.iter()
         .map(|(c, v)| match v {
-            Some(v) => format!("{} = {}", quote_ident(engine, c), quote_literal(engine, v)),
+            Some(v) => format!("{} = {}", quote_ident(engine, c), sql_value(engine, v)),
             None => format!("{} IS NULL", quote_ident(engine, c)),
         })
         .collect::<Vec<_>>()
@@ -2830,203 +2885,93 @@ pub fn browse_sql(
 
 // ── query ──────────────────────────────────────────────────────
 
-/// Find named `:param` placeholders in `sql`, in first-seen order, ignoring
-/// occurrences inside strings, comments and backtick identifiers, and skipping
-/// PostgreSQL `::type` casts. Returns the parameter names (without the colon).
-pub fn find_params(sql: &str) -> Vec<String> {
-    let chars: Vec<char> = sql.chars().collect();
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    // Reuse a tiny state machine for string/comment skipping.
-    #[derive(PartialEq)]
-    enum St {
-        Normal,
-        Single,
-        Double,
-        Backtick,
-        Line,
-        Block,
+/// Whether byte `b` of `sql` is inside one of `opaque`'s ranges, which are
+/// in order; `k` walks along with `b` as it grows.
+fn in_opaque(opaque: &[std::ops::Range<usize>], k: &mut usize, b: usize) -> bool {
+    while *k < opaque.len() && opaque[*k].end <= b {
+        *k += 1;
     }
-    let mut st = St::Normal;
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        match st {
-            St::Normal => match c {
-                '\'' => st = St::Single,
-                '"' => st = St::Double,
-                '`' => st = St::Backtick,
-                '-' if next == Some('-') => st = St::Line,
-                '#' => st = St::Line,
-                '/' if next == Some('*') => st = St::Block,
-                ':' if next == Some(':') => {
-                    i += 2; // PostgreSQL cast, not a param
-                    continue;
-                }
-                ':' if next.is_some_and(|n| n.is_ascii_alphabetic() || n == '_') => {
-                    let mut j = i + 1;
-                    let mut name = String::new();
-                    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                        name.push(chars[j]);
-                        j += 1;
-                    }
-                    if !out.contains(&name) {
-                        out.push(name);
-                    }
-                    i = j;
-                    continue;
-                }
-                _ => {}
-            },
-            St::Single => {
-                if c == '\\' {
-                    i += 2;
-                    continue;
-                }
-                if c == '\'' {
-                    st = St::Normal;
-                }
+    opaque.get(*k).is_some_and(|r| r.start <= b)
+}
+
+/// The `:param` placeholders in `sql` as byte ranges (colon included), in
+/// order, read the way `engine` reads it: not inside strings, quoted names
+/// or comments, and not PostgreSQL's `::type` casts. So `$$ … :x … $$` in
+/// PostgreSQL and `'it\'s :x'` in MySQL hold no parameter, and JSONB's
+/// `#>>` doesn't comment out the rest of the line.
+fn param_spans(engine: &str, sql: &str) -> Vec<std::ops::Range<usize>> {
+    let opaque = classify::opaque(sql, classify::dialect_for(engine));
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut k = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b':' || in_opaque(&opaque, &mut k, i) {
+            i += 1;
+            continue;
+        }
+        if bytes.get(i + 1) == Some(&b':') {
+            i += 2; // a cast, not a param
+            continue;
+        }
+        // `a:b` in a name or a number isn't one either.
+        let after_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !after_word
+            && bytes
+                .get(i + 1)
+                .is_some_and(|n| n.is_ascii_alphabetic() || *n == b'_')
+        {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
             }
-            St::Double => {
-                if c == '\\' {
-                    i += 2;
-                    continue;
-                }
-                if c == '"' {
-                    st = St::Normal;
-                }
-            }
-            St::Backtick => {
-                if c == '`' {
-                    st = St::Normal;
-                }
-            }
-            St::Line => {
-                if c == '\n' {
-                    st = St::Normal;
-                }
-            }
-            St::Block => {
-                if c == '*' && next == Some('/') {
-                    i += 2;
-                    st = St::Normal;
-                    continue;
-                }
-            }
+            out.push(i..j);
+            i = j;
+            continue;
         }
         i += 1;
+    }
+    out
+}
+
+/// Find named `:param` placeholders in `sql`, in first-seen order, read as
+/// `engine` reads it (see [`param_spans`]). Returns the names without the
+/// colon.
+pub fn find_params(engine: &str, sql: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in param_spans(engine, sql) {
+        let name = sql[r.start + 1..r.end].to_string();
+        if !out.contains(&name) {
+            out.push(name);
+        }
     }
     out
 }
 
 /// Substitute `:param` placeholders with quoted SQL literals from `values`
-/// (missing values become NULL). Ignores strings/comments and `::` casts, like
-/// [`find_params`].
+/// (missing values become NULL), the ones [`find_params`] finds.
 pub fn substitute_params(engine: &str, sql: &str, values: &HashMap<String, String>) -> String {
-    let chars: Vec<char> = sql.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    #[derive(PartialEq)]
-    enum St {
-        Normal,
-        Single,
-        Double,
-        Backtick,
-        Line,
-        Block,
-    }
-    let mut st = St::Normal;
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        match st {
-            St::Normal => match c {
-                '\'' => {
-                    st = St::Single;
-                    out.push(c);
-                }
-                '"' => {
-                    st = St::Double;
-                    out.push(c);
-                }
-                '`' => {
-                    st = St::Backtick;
-                    out.push(c);
-                }
-                '-' if next == Some('-') => {
-                    st = St::Line;
-                    out.push(c);
-                }
-                '#' => {
-                    st = St::Line;
-                    out.push(c);
-                }
-                '/' if next == Some('*') => {
-                    st = St::Block;
-                    out.push(c);
-                }
-                ':' if next == Some(':') => {
-                    out.push(':');
-                    out.push(':');
-                    i += 2;
-                    continue;
-                }
-                ':' if next.is_some_and(|n| n.is_ascii_alphabetic() || n == '_') => {
-                    let mut j = i + 1;
-                    let mut name = String::new();
-                    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                        name.push(chars[j]);
-                        j += 1;
-                    }
-                    match values.get(&name) {
-                        Some(v) => out.push_str(&quote_literal(engine, v)),
-                        None => out.push_str("NULL"),
-                    }
-                    i = j;
-                    continue;
-                }
-                _ => out.push(c),
-            },
-            // A backslash escapes the next character inside a string, as in
-            // `find_params` — otherwise `'it\'s :x'` would end the string early
-            // and substitute a placeholder that sits inside it.
-            St::Single | St::Double if c == '\\' => {
-                out.push(c);
-                if let Some(n) = next {
-                    out.push(n);
-                }
-                i += 2;
-                continue;
-            }
-            _ => {
-                out.push(c);
-                match st {
-                    St::Single if c == '\'' => st = St::Normal,
-                    St::Double if c == '"' => st = St::Normal,
-                    St::Backtick if c == '`' => st = St::Normal,
-                    St::Line if c == '\n' => st = St::Normal,
-                    St::Block if c == '*' && next == Some('/') => {
-                        out.push('/');
-                        i += 2;
-                        st = St::Normal;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0;
+    for r in param_spans(engine, sql) {
+        out.push_str(&sql[last..r.start]);
+        match values.get(&sql[r.start + 1..r.end]) {
+            Some(v) => out.push_str(&quote_literal(engine, v)),
+            None => out.push_str("NULL"),
         }
-        i += 1;
+        last = r.end;
     }
+    out.push_str(&sql[last..]);
     out
 }
 
-/// Split a SQL script into individual statements on top-level `;`, ignoring
-/// semicolons inside string literals (`'…'`, `"…"`), backtick identifiers,
-/// line comments (`-- …`, `# …`) and block comments (`/* … */`). Handles
-/// doubled-quote (`''`) and backslash escapes inside strings. Blank statements
-/// are dropped.
-pub fn split_statements(sql: &str) -> Vec<String> {
-    split_statement_ranges(sql)
+/// Split a SQL script into individual statements on top-level `;`, read as
+/// `engine` reads it: not at a `;` in a string, quoted name or comment —
+/// which for PostgreSQL includes `$$ … $$` function bodies and not `#`, and
+/// for MySQL `\'` inside a string and `#` comments. Blank statements are
+/// dropped.
+pub fn split_statements(engine: &str, sql: &str) -> Vec<String> {
+    split_statement_ranges(engine, sql)
         .into_iter()
         .map(|(s, e)| sql[s..e].to_string())
         .collect()
@@ -3034,21 +2979,9 @@ pub fn split_statements(sql: &str) -> Vec<String> {
 
 /// Like [`split_statements`], but returns the byte range of each (trimmed,
 /// non-empty) statement in `sql` — used to run the statement under the cursor.
-pub fn split_statement_ranges(sql: &str) -> Vec<(usize, usize)> {
-    #[derive(PartialEq)]
-    enum St {
-        Normal,
-        Single,
-        Double,
-        Backtick,
-        Line,
-        Block,
-    }
+pub fn split_statement_ranges(engine: &str, sql: &str) -> Vec<(usize, usize)> {
+    let opaque = classify::opaque(sql, classify::dialect_for(engine));
     let mut out = Vec::new();
-    let mut st = St::Normal;
-    let idx: Vec<(usize, char)> = sql.char_indices().collect();
-    // Byte where the current segment starts (after the last top-level `;`).
-    let mut seg_start = 0usize;
     let push = |out: &mut Vec<(usize, usize)>, from: usize, to: usize| {
         let seg = &sql[from..to];
         let trimmed = seg.trim();
@@ -3058,56 +2991,13 @@ pub fn split_statement_ranges(sql: &str) -> Vec<(usize, usize)> {
             out.push((start, start + trimmed.len()));
         }
     };
-    let mut i = 0;
-    while i < idx.len() {
-        let (b, c) = idx[i];
-        let next = idx.get(i + 1).map(|x| x.1);
-        match st {
-            St::Normal => match c {
-                ';' => {
-                    push(&mut out, seg_start, b);
-                    seg_start = b + 1; // ';' is one byte
-                }
-                '\'' => st = St::Single,
-                '"' => st = St::Double,
-                '`' => st = St::Backtick,
-                '-' if next == Some('-') => st = St::Line,
-                '#' => st = St::Line,
-                '/' if next == Some('*') => st = St::Block,
-                _ => {}
-            },
-            St::Single | St::Double => {
-                let quote = if st == St::Single { '\'' } else { '"' };
-                if c == '\\' {
-                    i += 2;
-                    continue;
-                } else if c == quote {
-                    if next == Some(quote) {
-                        i += 2;
-                        continue;
-                    }
-                    st = St::Normal;
-                }
-            }
-            St::Backtick => {
-                if c == '`' {
-                    st = St::Normal;
-                }
-            }
-            St::Line => {
-                if c == '\n' {
-                    st = St::Normal;
-                }
-            }
-            St::Block => {
-                if c == '*' && next == Some('/') {
-                    i += 2;
-                    st = St::Normal;
-                    continue;
-                }
-            }
+    let mut seg_start = 0usize;
+    let mut k = 0;
+    for (b, c) in sql.bytes().enumerate() {
+        if c == b';' && !in_opaque(&opaque, &mut k, b) {
+            push(&mut out, seg_start, b);
+            seg_start = b + 1;
         }
-        i += 1;
     }
     push(&mut out, seg_start, sql.len());
     out
@@ -3477,20 +3367,36 @@ fn pg_run(client: &mut postgres::Client, sql: &str, max: usize) -> Result<PgRows
 
 fn mysql_value_to_string(v: &mysql::Value) -> Option<String> {
     use mysql::Value::*;
+    // Microseconds when there are any, so a `DATETIME(6)` key matches its
+    // row and the optimistic lock sees a change within the second.
+    let frac = |us: u32| {
+        if us == 0 {
+            String::new()
+        } else {
+            format!(".{us:06}")
+        }
+    };
     match v {
         NULL => None,
-        Bytes(b) => Some(String::from_utf8_lossy(b).to_string()),
+        // Text, or else binary (a `BINARY(16)` UUID), shown as its bytes —
+        // lossy UTF-8 turned every invalid byte into the same `�`.
+        Bytes(b) => Some(match std::str::from_utf8(b) {
+            Ok(t) => t.to_string(),
+            Err(_) => binary_cell(b),
+        }),
         Int(i) => Some(i.to_string()),
         UInt(u) => Some(u.to_string()),
         Float(f) => Some(f.to_string()),
         Double(d) => Some(d.to_string()),
-        Date(y, mo, d, h, mi, s, _us) => {
-            Some(format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}"))
-        }
-        Time(neg, days, h, mi, s, _us) => Some(format!(
-            "{}{}:{mi:02}:{s:02}",
+        Date(y, mo, d, h, mi, s, us) => Some(format!(
+            "{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}{}",
+            frac(*us)
+        )),
+        Time(neg, days, h, mi, s, us) => Some(format!(
+            "{}{}:{mi:02}:{s:02}{}",
             if *neg { "-" } else { "" },
-            *h as u32 + days * 24
+            *h as u32 + days * 24,
+            frac(*us)
         )),
     }
 }
@@ -5038,7 +4944,7 @@ mod tests {
     fn substitute_params_respects_backslash_escapes_like_find_params() {
         // `\'` doesn't end the string, so `:x` inside it is not a parameter.
         let sql = r"SELECT 'it\'s :x' AS s, :y AS y";
-        assert_eq!(find_params(sql), vec!["y".to_string()]);
+        assert_eq!(find_params("mysql", sql), vec!["y".to_string()]);
         let mut vals = std::collections::HashMap::new();
         vals.insert("x".to_string(), "X".to_string());
         vals.insert("y".to_string(), r"a\".to_string());
@@ -5106,7 +5012,7 @@ mod tests {
         let sql =
             "SELECT * FROM t WHERE id = :id AND name = ':notparam' -- :nope\n  AND x = :id::int";
         // :id found once; the one in the string/comment ignored; ::int cast skipped.
-        assert_eq!(find_params(sql), vec!["id".to_string()]);
+        assert_eq!(find_params("mysql", sql), vec!["id".to_string()]);
         let mut vals = std::collections::HashMap::new();
         vals.insert("id".to_string(), "O'x".to_string());
         let out = substitute_params("mysql", sql, &vals);
@@ -5121,49 +5027,159 @@ mod tests {
     #[test]
     fn split_statements_basic_and_edge_cases() {
         assert_eq!(
-            split_statements("SELECT 1; SELECT 2"),
+            split_statements("mysql", "SELECT 1; SELECT 2"),
             vec!["SELECT 1", "SELECT 2"]
         );
         // trailing semicolon + blank fragments dropped
-        assert_eq!(split_statements("SELECT 1;;  ;"), vec!["SELECT 1"]);
+        assert_eq!(split_statements("mysql", "SELECT 1;;  ;"), vec!["SELECT 1"]);
         // semicolon inside a single-quoted string is not a separator
         assert_eq!(
-            split_statements("INSERT INTO t VALUES ('a;b'); SELECT 1"),
+            split_statements("mysql", "INSERT INTO t VALUES ('a;b'); SELECT 1"),
             vec!["INSERT INTO t VALUES ('a;b')", "SELECT 1"]
         );
         // doubled-quote escape keeps the string intact
         assert_eq!(
-            split_statements("SELECT 'O''Brien; x'; SELECT 2"),
+            split_statements("mysql", "SELECT 'O''Brien; x'; SELECT 2"),
             vec!["SELECT 'O''Brien; x'", "SELECT 2"]
         );
         // backslash escape
         assert_eq!(
-            split_statements("SELECT 'a\\'; b'; SELECT 2"),
+            split_statements("mysql", "SELECT 'a\\'; b'; SELECT 2"),
             vec!["SELECT 'a\\'; b'", "SELECT 2"]
         );
         // line + block comments containing semicolons
         assert_eq!(
-            split_statements("SELECT 1 -- c; c\n; SELECT 2"),
+            split_statements("mysql", "SELECT 1 -- c; c\n; SELECT 2"),
             vec!["SELECT 1 -- c; c", "SELECT 2"]
         );
         assert_eq!(
-            split_statements("SELECT 1 /* a; b */; SELECT 2"),
+            split_statements("mysql", "SELECT 1 /* a; b */; SELECT 2"),
             vec!["SELECT 1 /* a; b */", "SELECT 2"]
         );
         // backtick identifier with a semicolon
         assert_eq!(
-            split_statements("SELECT `we;ird`; SELECT 2"),
+            split_statements("mysql", "SELECT `we;ird`; SELECT 2"),
             vec!["SELECT `we;ird`", "SELECT 2"]
         );
         // single statement, no trailing semicolon
-        assert_eq!(split_statements("SELECT 1"), vec!["SELECT 1"]);
-        assert!(split_statements("  ;; ").is_empty());
+        assert_eq!(split_statements("mysql", "SELECT 1"), vec!["SELECT 1"]);
+        assert!(split_statements("mysql", "  ;; ").is_empty());
+    }
+
+    /// A binary key reads as its bytes, and an edit through it reaches its
+    /// row; two blobs of one length aren't the same value to the lock.
+    #[test]
+    fn binary_values_are_keys_and_locks_like_any_other() {
+        assert_eq!(binary_cell(&[0x00, 0xff, 0x10]), "\\x00ff10");
+        let big = vec![7u8; 100];
+        let mut other = big.clone();
+        other[50] = 8;
+        assert!(is_opaque_binary(&binary_cell(&big)));
+        assert_ne!(binary_cell(&big), binary_cell(&other));
+        assert!(!is_opaque_binary("\\x00"));
+        assert_eq!(sql_value("mysql", "\\x0aff"), "X'0aff'");
+        assert_eq!(sql_value("sqlite", "\\x0aff"), "X'0aff'");
+        assert_eq!(sql_value("postgres", "\\x0aff"), "E'\\\\x0aff'");
+        // Not a hex value: a string as before.
+        assert_eq!(sql_value("mysql", "\\xyz"), "'\\\\xyz'");
+
+        let dir = std::env::temp_dir().join(format!("e-db-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bin.sqlite");
+        let _ = std::fs::remove_file(&file);
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE t (id BLOB PRIMARY KEY, v TEXT, b BLOB);
+                 INSERT INTO t VALUES (X'0123456789abcdef0123456789abcdef', 'a', X'00010203');
+                 INSERT INTO t VALUES (X'fedcba9876543210fedcba9876543210', 'b', X'00010204');",
+            )
+            .unwrap();
+        let conn = connect(&DbConfig {
+            engine: "sqlite".into(),
+            path: file.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let page = query(&conn, "SELECT id, v, b FROM t ORDER BY v", 10).unwrap();
+        let id = page.rows[0][0].clone();
+        assert_eq!(id.as_deref(), Some("\\x0123456789abcdef0123456789abcdef"));
+        assert_ne!(page.rows[0][2], page.rows[1][2], "same length, other bytes");
+        let pk = vec![("id".to_string(), id)];
+        let n = update_cell(&conn, "sqlite", "t", "v", Some("z"), &pk).unwrap();
+        assert_eq!(n, 1, "the key found its row");
+        // The lock sees the blob as read, and a change to it.
+        let check = |want: &Option<String>| RowCheck {
+            table: "t".into(),
+            pk: pk.clone(),
+            columns: vec![("b".into(), want.clone())],
+        };
+        assert_eq!(
+            execute_checked(
+                &conn,
+                &[check(&page.rows[0][2])],
+                &["UPDATE t SET v = 'y' WHERE v = 'z'".into()]
+            ),
+            Ok(1)
+        );
+        assert!(matches!(
+            execute_checked(
+                &conn,
+                &[check(&page.rows[1][2])],
+                &["UPDATE t SET v = 'x'".into()]
+            ),
+            Err(TxError::Conflicts(_))
+        ));
+        // And an edit of a binary cell writes bytes, not the text.
+        update_cell(&conn, "sqlite", "t", "b", Some("\\xff"), &pk).unwrap();
+        let b = query(&conn, "SELECT typeof(b), hex(b) FROM t WHERE v = 'y'", 1).unwrap();
+        assert_eq!(b.rows[0], vec![Some("blob".into()), Some("FF".into())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each engine's script is split and searched for `:params` the way that
+    /// engine reads it.
+    #[test]
+    fn scripts_are_read_in_their_own_dialect() {
+        // PostgreSQL: a function body in `$$` is one statement, `#>>` is an
+        // operator, and `\` doesn't escape in a plain string.
+        let pg =
+            "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;\n\
+                  SELECT data #>> '{a,b}' FROM t WHERE id = :id;\n\
+                  SELECT 'C:\\'; SELECT :other";
+        let parts = split_statements("postgres", pg);
+        assert_eq!(parts.len(), 4, "{parts:#?}");
+        assert!(parts[0].ends_with("LANGUAGE plpgsql"));
+        assert_eq!(find_params("postgres", pg), vec!["id", "other"]);
+        // A `:x` in a dollar-quoted body is the function's, not a param.
+        assert!(find_params("pgsql", "DO $$ BEGIN PERFORM :x; END $$").is_empty());
+        // `::` casts stay.
+        assert_eq!(find_params("postgres", "SELECT :a::int"), vec!["a"]);
+        // MySQL: `#` comments, `\'` inside a string.
+        let my = "SELECT 'it\\'s; :no' # a comment; :nor\nFROM t WHERE a = :yes; SELECT 2";
+        assert_eq!(split_statements("mysql", my).len(), 2);
+        assert_eq!(find_params("mysql", my), vec!["yes"]);
+        // SQLite: neither.
+        let lite = "SELECT 'a\\'; SELECT # FROM t";
+        assert_eq!(
+            split_statements("sqlite", lite),
+            vec!["SELECT 'a\\'", "SELECT # FROM t"]
+        );
+        // Substitution follows the same reading.
+        let mut v = HashMap::new();
+        v.insert("id".to_string(), "7".to_string());
+        assert_eq!(
+            substitute_params("postgres", "SELECT j #> '{x}' FROM t WHERE id = :id", &v),
+            "SELECT j #> '{x}' FROM t WHERE id = '7'"
+        );
+        // An array slice isn't a param.
+        assert!(find_params("postgres", "SELECT a[lo:hi] FROM t").is_empty());
     }
 
     #[test]
     fn split_statement_ranges_map_back_to_text() {
         let sql = "SELECT 1;  SELECT 2 ; SELECT 'a;b'";
-        let ranges = split_statement_ranges(sql);
+        let ranges = split_statement_ranges("mysql", sql);
         let slices: Vec<&str> = ranges.iter().map(|(s, e)| &sql[*s..*e]).collect();
         assert_eq!(slices, vec!["SELECT 1", "SELECT 2", "SELECT 'a;b'"]);
         // A cursor inside the second statement resolves to its range.

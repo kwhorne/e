@@ -133,21 +133,43 @@ impl AppState {
 
     /// Ask before discarding: it throws away uncommitted work for good, and the
     /// button sits right next to "stage".
-    pub fn git_discard(&self, path: String) {
+    ///
+    /// An untracked file has no copy in git to go back to, so discarding it
+    /// (as `git checkout` refused to) moves it to the Trash.
+    pub fn git_discard(&self, path: String, untracked: bool) {
         let state = *self;
         let name = std::path::Path::new(&path)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone());
+        let (title, detail, action) = if untracked {
+            (
+                format!("Delete “{name}”?"),
+                "Git doesn't track it, so there is nothing to go back to: it goes to the Trash.",
+                "Move to Trash",
+            )
+        } else {
+            (
+                format!("Discard changes to “{name}”?"),
+                "Its uncommitted changes are thrown away. This can't be undone.",
+                "Discard",
+            )
+        };
         self.ui.confirm.set(Some(crate::dialogs::Confirm {
-            title: format!("Discard changes to “{name}”?"),
-            detail: "Its uncommitted changes are thrown away. This can't be undone.".into(),
-            action: "Discard",
+            title,
+            detail: detail.into(),
+            action,
             on_confirm: std::rc::Rc::new(move || {
                 let path = path.clone();
                 state.with_repo(
-                    "checkout",
-                    move |repo| git::discard(repo, &path),
+                    if untracked { "trash" } else { "checkout" },
+                    move |repo| {
+                        if untracked {
+                            crate::platform::trash(&repo.join(&path))
+                        } else {
+                            git::discard(repo, &path)
+                        }
+                    },
                     |s| s.fs_rev.update(|r| *r += 1),
                 );
             }),
@@ -217,6 +239,8 @@ impl AppState {
 fn badge_color(entry: &StatusEntry) -> Color {
     if entry.is_untracked() {
         theme::fg_dim()
+    } else if entry.is_conflicted() {
+        theme::error()
     } else {
         match entry.badge() {
             'M' | 'R' => theme::warning(), // yellow
@@ -241,8 +265,26 @@ fn icon_btn(glyph: &'static str) -> impl IntoView {
     })
 }
 
+/// Which list of the panel: conflicts to resolve, staged, or changes.
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Conflicts,
+    Staged,
+    Changes,
+}
+
+impl Group {
+    fn holds(self, e: &StatusEntry) -> bool {
+        match self {
+            Group::Conflicts => e.is_conflicted(),
+            Group::Staged => e.is_staged(),
+            Group::Changes => e.is_unstaged(),
+        }
+    }
+}
+
 /// One file row: badge + name + actions (stage/unstage/discard).
-fn file_row(state: AppState, entry: StatusEntry, staged: bool) -> impl IntoView {
+fn file_row(state: AppState, entry: StatusEntry, group: Group) -> impl IntoView {
     let path = entry.path.clone();
     let name = PathBuf::from(&entry.path)
         .file_name()
@@ -252,17 +294,31 @@ fn file_row(state: AppState, entry: StatusEntry, staged: bool) -> impl IntoView 
     let color = badge_color(&entry);
     let open_path = path.clone();
 
-    let actions = if staged {
-        let p = path.clone();
-        stack((icon_btn("−").on_click_stop(move |_| state.git_unstage(p.clone())),))
+    let untracked = entry.is_untracked();
+    let actions = match group {
+        Group::Staged => {
+            let p = path.clone();
+            stack((icon_btn("−").on_click_stop(move |_| state.git_unstage(p.clone())),))
+                .style(|s| s.items_center().gap(2.0))
+                .into_any()
+        }
+        // Resolved by editing the file; staging it marks it resolved. No
+        // discard: `git checkout` refuses an unmerged path.
+        Group::Conflicts => {
+            let p = path.clone();
+            stack((icon_btn("+").on_click_stop(move |_| state.git_stage(p.clone())),))
+                .style(|s| s.items_center().gap(2.0))
+                .into_any()
+        }
+        Group::Changes => {
+            let (p1, p2) = (path.clone(), path.clone());
+            stack((
+                icon_btn("↺").on_click_stop(move |_| state.git_discard(p1.clone(), untracked)),
+                icon_btn("+").on_click_stop(move |_| state.git_stage(p2.clone())),
+            ))
             .style(|s| s.items_center().gap(2.0))
-    } else {
-        let (p1, p2) = (path.clone(), path.clone());
-        stack((
-            icon_btn("↺").on_click_stop(move |_| state.git_discard(p1.clone())),
-            icon_btn("+").on_click_stop(move |_| state.git_stage(p2.clone())),
-        ))
-        .style(|s| s.items_center().gap(2.0))
+            .into_any()
+        }
     };
 
     stack((
@@ -287,7 +343,7 @@ fn file_row(state: AppState, entry: StatusEntry, staged: bool) -> impl IntoView 
     .on_click_stop(move |_| state.open_git_file(open_path.clone()))
 }
 
-fn group(state: AppState, title: &'static str, staged: bool) -> impl IntoView {
+fn group(state: AppState, title: &'static str, group: Group) -> impl IntoView {
     let header = label(move || title.to_string()).style(|s| {
         s.color(theme::fg_dim())
             .font_size(11.0)
@@ -299,33 +355,22 @@ fn group(state: AppState, title: &'static str, staged: bool) -> impl IntoView {
         move || {
             state.git.status.with(|st| {
                 st.iter()
-                    .filter(|e| {
-                        if staged {
-                            e.is_staged()
-                        } else {
-                            e.is_unstaged()
-                        }
-                    })
+                    .filter(|e| group.holds(e))
                     .cloned()
                     .enumerate()
                     .collect::<Vec<_>>()
             })
         },
         |(i, e)| (*i, e.path.clone(), e.badge()),
-        move |(_, e)| file_row(state, e, staged),
+        move |(_, e)| file_row(state, e, group),
     )
     .style(|s| s.flex_col().width_full());
 
     let any = move || {
-        state.git.status.with(|st| {
-            st.iter().any(|e| {
-                if staged {
-                    e.is_staged()
-                } else {
-                    e.is_unstaged()
-                }
-            })
-        })
+        state
+            .git
+            .status
+            .with(|st| st.iter().any(|e| group.holds(e)))
     };
 
     stack((header, rows)).style(move |s| {
@@ -553,8 +598,9 @@ pub fn git_panel(state: AppState) -> impl IntoView {
 
     let lists = scroll(
         stack((
-            group(state, "STAGED CHANGES", true),
-            group(state, "CHANGES", false),
+            group(state, "MERGE CONFLICTS", Group::Conflicts),
+            group(state, "STAGED CHANGES", Group::Staged),
+            group(state, "CHANGES", Group::Changes),
             commits,
         ))
         .style(|s| s.flex_col().width_full()),

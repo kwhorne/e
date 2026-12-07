@@ -19,10 +19,17 @@ sidebar if hidden). The panel shows:
   - shows a coloured status badge (`M` modified, `A` added, `D` deleted),
   - opens the file when clicked,
   - **−** unstages it.
-- **CHANGES** — unstaged and untracked files. Each row:
+- **MERGE CONFLICTS** — files a merge, rebase or stash pop left unmerged,
+  marked `!`. Resolve the conflict in the file, then **+** stages it, which
+  marks it resolved.
+- **CHANGES** — unstaged and untracked (`U`) files. Each row:
   - **+** stages it,
   - **↺** discards work-tree changes (`git checkout -- <file>`) — after asking,
-    since it can't be undone.
+    since it can't be undone. An untracked file has nothing to go back to, so
+    discarding it moves it to the Trash.
+
+On a detached HEAD the branch row shows the commit, and the branch menu lists
+the branches to switch to.
 
 Git runs in the background, so a slow push or a pre-commit hook doesn't freeze
 the window. A failure is shown with git's own message, and a commit git

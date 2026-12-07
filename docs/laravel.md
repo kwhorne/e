@@ -652,9 +652,17 @@ it changes, and goes when its own line changes.
   service providers start. It reads the configuration the app actually
   loaded, so a cached config counts as well as `.env`.
 
-Some things are beyond it:
-- DDL on MySQL commits as it runs.
-- Files written with plain PHP (`file_put_contents`, `fopen`) rather than
+Some things are beyond it, and do happen:
+- **DDL and `TRUNCATE` on MySQL** commit as they run, and so does
+  everything before them in the transaction.
+- **An explicit `DB::commit()`** in the code commits the transaction the
+  run holds.
+- **Cache and Redis writes**, and sessions kept there, are real.
+- **Broadcasts** sent straight away (`broadcastNow`, a `ShouldBroadcastNow`
+  event) reach Pusher, Reverb or Ably.
+- **HTTP sent without Laravel's client** — Guzzle, cURL, a vendor SDK — goes
+  out; only `Http::` requests are stopped.
+- **Files written with plain PHP** (`file_put_contents`, `fopen`) rather than
   through `Storage` go to disk.
 
 Evaluate those expressions with that in mind.

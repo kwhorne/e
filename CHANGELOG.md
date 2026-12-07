@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Typing a bracket or quote no longer types it twice.** With auto-pairing on
+  (the default), `(` gave `(()`, `"` gave three quotes, and typing `)` over a
+  `)` gave `))`: a key the editor had handled was then typed as well. ⌥Z (word
+  wrap) no longer puts an `Ω` in the file.
+- **⌥ characters in every text field.** On a Norwegian, German or other
+  European Mac keyboard `{ } [ ] | @ $ \` are typed with ⌥, and the search,
+  replace, ⌘P, rename, settings and database fields dropped them. In the
+  editor, brackets typed with ⌥ are auto-paired too.
+- **Lists show what they hold.** Search hits, code actions, the outline, the
+  debugger's frames and variables, hunk peeks, diffs and 20 other lists kept
+  a row's old text, and its old click target, when the list changed under it.
+- **Workspace search stays open when you use it.** A click on the Replace
+  field, Aa, Replace All or a ⌘P source tab closed the overlay; now only a
+  click outside it does, and typing goes back to the search field.
+- **e-verify calls a route that stopped answering broken**, not faster: no
+  response (a crash, a refused connection) is fast and runs no queries.
+- **A pull request's review can't land in another one.** Switching pull
+  request, or back to the session, while one was still loading let the slow
+  one overwrite what was shown — Revert and Ship included — and the new one
+  never loaded.
+- **Cascade stays fast in a long chat.** Every token streamed diffed every
+  edit card's files again and rebuilt their views; now that happens when an
+  edit lands.
+- **The migration dry run only runs on a local database.** It refuses a
+  production app or a database on another host, with the same guard as
+  inline evaluation, and only runs in a trusted project.
+- **No database connection behind your back.** The column cache e reads on
+  opening a project now waits for the project to be trusted, and leaves a
+  database that looks like production alone.
+- **Installing the `e` command** passes the app's path to the administrator
+  prompt as an argument, so a quote in the path can't break the root shell
+  command; off macOS it says what to run.
+- **A failed update keeps the old app.** When the new app couldn't be put in
+  place and the old one couldn't be put back, the old one was deleted with the
+  staging folder.
+- **JUnit reports**: a test's `name` was read from `classname` when that came
+  first (Vitest, Jest, pytest, JUnit 5).
+- **Windows: links open without cmd.** `cmd /C start` read `&`, `|` and `%` in
+  a URL as its own.
+- Text fields no longer start another cursor-blink timer each time they are
+  drawn.
+
 ## [0.31.1] - 2026-11-22
 
 ### Fixed

@@ -9,7 +9,7 @@ fn is_ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct EventNode {
     pub event: String,
     pub event_file: Option<PathBuf>,

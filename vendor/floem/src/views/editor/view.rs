@@ -1180,7 +1180,12 @@ fn editor_content(
                     return;
                 };
 
-                handle_key_event(&keypress, key_event.modifiers);
+                // A key the handler took (an auto-paired bracket, ⌥Z for
+                // wrap…) is done: typing it as well put `((` for `(`, and an
+                // `Ω` beside the wrap toggle.
+                if handle_key_event(&keypress, key_event.modifiers) == CommandExecuted::Yes {
+                    return;
+                }
 
                 let mut mods = key_event.modifiers;
                 mods.set(Modifiers::SHIFT, false);

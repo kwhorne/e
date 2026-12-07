@@ -51,7 +51,13 @@ impl AppState {
     /// Eloquent attribute completion. Runs in the background.
     pub fn load_db_schema_cache(&self) {
         let root = self.root.get_untracked();
-        let Some(cfg) = e_db::from_env(&root) else {
+        // Unasked, on opening a project: only in one that is trusted, and
+        // only a database on this machine — not a production one `.env`
+        // happens to name. The Database panel still connects when asked.
+        if !self.trusted.get_untracked() {
+            return;
+        }
+        let Some(cfg) = e_db::from_env(&root).filter(|c| !c.looks_like_prod()) else {
             return;
         };
         let state = *self;

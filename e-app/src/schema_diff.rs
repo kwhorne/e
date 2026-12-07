@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 /// One discrepancy between migrations and the database.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DiffRow {
     pub table: String,
     pub column: String,
@@ -258,7 +258,7 @@ pub fn schema_diff_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, row)| {
             let badge_text = match (row.in_db, row.in_migration) {
                 (true, false) => "in DB, not in migrations",

@@ -117,7 +117,7 @@ pub fn debug_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, f)| (*i, f.name.clone(), f.path.clone(), f.line),
         move |(_, f)| {
             let path = f.path.clone();
             let line = f.line;
@@ -163,7 +163,7 @@ pub fn debug_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, v)| (*i, v.name.clone(), v.value.clone(), v.ty.clone()),
         move |(_, v)| {
             let name = v.name.clone();
             let value = if v.ty.is_empty() {
@@ -211,7 +211,7 @@ pub fn debug_panel(state: AppState) -> impl IntoView {
             out.sort();
             out.into_iter().enumerate().collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, bp)| (*i, bp.clone()),
         move |(_, (path, line))| {
             let base = Path::new(&path)
                 .file_name()

@@ -91,7 +91,7 @@ pub fn relation_graph_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, node)| {
             let file = node.file.clone();
             let head = stack((
@@ -129,7 +129,7 @@ pub fn relation_graph_panel(state: AppState) -> impl IntoView {
                             .collect::<Vec<_>>()
                     }
                 },
-                |(i, _)| *i,
+                |(i, it)| crate::row_key::row_key(*i, it),
                 move |(_, r)| {
                     let flag = if r.ok { "" } else { "  ⚠ no FK" };
                     let text = format!("{}()  {} → {}{}", r.method, r.kind, r.target, flag);

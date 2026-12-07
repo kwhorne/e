@@ -19,7 +19,7 @@ pub fn code_action_picker(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, item)| (*i, item.title.clone()),
         move |(i, item)| {
             let title = item.title.clone();
             label(move || title.clone())

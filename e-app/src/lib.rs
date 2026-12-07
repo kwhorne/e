@@ -112,6 +112,7 @@ mod request;
 mod review;
 mod review_pulls;
 mod review_view;
+mod row_key;
 mod run_consent;
 mod runtime;
 mod runtime_lens;

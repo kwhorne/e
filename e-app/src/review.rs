@@ -185,7 +185,11 @@ impl AppState {
         let project = self.root.get_untracked();
         let rules = self.project.rules.get_untracked();
         let rules_root = self.agent_project_root();
+        let (load, asked) = (self.review.load, self.review.load.get_untracked());
         let send = create_ext_action(self.cx, move |res: Result<(String, Vec<Flag>), String>| {
+            if load.get_untracked() != asked {
+                return;
+            }
             busy.set(false);
             match res {
                 Ok((diff, unchecked)) => {
@@ -651,6 +655,10 @@ mod tests {
 #[derive(Clone, Copy)]
 pub struct ReviewPanel {
     pub open: floem::reactive::RwSignal<bool>,
+    /// Counts what the panel was asked to show (the session, pull request
+    /// #N): a diff read for an earlier one is dropped when it comes in, so a
+    /// slow #10 can't land in #20, or in the session with its Revert.
+    pub load: floem::reactive::RwSignal<u64>,
     pub changeset: floem::reactive::RwSignal<e_review::Changeset>,
     /// Commit the session started at; `None` = review everything uncommitted.
     pub base: floem::reactive::RwSignal<Option<String>>,

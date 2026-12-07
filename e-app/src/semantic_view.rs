@@ -83,7 +83,7 @@ pub fn semantic_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, hit)| {
             let root = state.root.get_untracked();
             let rel = hit

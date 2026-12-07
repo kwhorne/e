@@ -49,7 +49,7 @@ pub fn outline_panel(state: AppState) -> impl IntoView {
 
     let rows = dyn_stack(
         move || items.get().into_iter().enumerate().collect::<Vec<_>>(),
-        |(i, _)| *i,
+        |(i, it)| (*i, it.name.clone(), it.line, it.char, it.depth),
         move |(_, it)| {
             let (icon, color) = kind_icon(it.kind);
             let indent = 8.0 + it.depth as f64 * 14.0;

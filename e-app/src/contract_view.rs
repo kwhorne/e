@@ -103,7 +103,7 @@ pub fn contract_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, p)| {
             let flag = if p.unused {
                 "  ⚠ sent but unused"
@@ -140,7 +140,7 @@ pub fn contract_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, key)| {
             let text = format!("{key}  ⚠ used but never sent");
             label(move || text.clone()).style(move |s| {
@@ -166,7 +166,7 @@ pub fn contract_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, f)| {
             let header = format!(
                 "form → {}  ({})",

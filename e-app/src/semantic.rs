@@ -22,7 +22,7 @@ pub struct Chunk {
     pub text: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SemHit {
     pub path: PathBuf,
     pub line: usize,

@@ -234,7 +234,7 @@ fn diff_pane(state: AppState, path: Option<String>) -> floem::AnyView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, f)| {
             let color = severity_color(f.severity);
             let text = if f.line > 0 {

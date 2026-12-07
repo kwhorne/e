@@ -37,7 +37,7 @@ pub fn diff_view(state: AppState) -> impl IntoView {
 
             let rows = dyn_stack(
                 move || lines.clone().into_iter().enumerate().collect::<Vec<_>>(),
-                |(i, _)| *i,
+                |(i, dl)| (*i, dl.kind as u8, dl.text.clone()),
                 move |(_, dl)| {
                     let (sign, color, bg) = match dl.kind {
                         DiffKind::Added => (
@@ -127,7 +127,7 @@ pub fn file_diff_view(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, dl)| (*i, dl.kind as u8, dl.text.clone()),
         move |(_, dl)| {
             let (sign, color, bg) = match dl.kind {
                 DiffKind::Added => (

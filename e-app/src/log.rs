@@ -80,7 +80,7 @@ pub fn laravel_log_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, line)| {
             let frame = parse_frame(&line);
             let color = line_color(&line);

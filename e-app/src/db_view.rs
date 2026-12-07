@@ -1807,7 +1807,7 @@ pub fn db_erd_panel(state: AppState) -> impl IntoView {
             fks.sort_by(|a, b| a.table.cmp(&b.table).then(a.column.cmp(&b.column)));
             fks.into_iter().enumerate().collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, fk)| {
             let text = format!(
                 "{}.{}  →  {}.{}",
@@ -1874,7 +1874,7 @@ pub fn db_params_dialog(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, (name, sig))| {
             let label_name = name.clone();
             stack((
@@ -3317,7 +3317,7 @@ fn db_write_log_panel(state: AppState) -> impl IntoView {
             v.reverse();
             v
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, e)| {
             let fwd = e.forward.clone();
             let rev = e.reverse.clone();
@@ -3472,7 +3472,7 @@ fn db_history_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, e)| {
             let sql = e.sql.clone();
             let sql_for_click = sql.clone();
@@ -4166,7 +4166,7 @@ fn result_grid(state: AppState) -> impl IntoView {
         move |(ri, row)| {
             let cells = dyn_stack(
                 move || row.clone().into_iter().enumerate().collect::<Vec<_>>(),
-                |(i, _)| *i,
+                |(i, it)| crate::row_key::row_key(*i, it),
                 move |(ci, cell)| {
                     let is_null = cell.is_none();
                     let text = match &cell {
@@ -4273,7 +4273,7 @@ fn result_grid(state: AppState) -> impl IntoView {
         move |(_, cells)| {
             dyn_stack(
                 move || cells.clone().into_iter().enumerate().collect::<Vec<_>>(),
-                |(i, _)| *i,
+                |(i, it)| crate::row_key::row_key(*i, it),
                 move |(_, cell)| {
                     let (text, given) = match cell {
                         NewCell::Value(v) => (sanitize_cell(&v), true),

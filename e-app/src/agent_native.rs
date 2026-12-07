@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use e_agent::{ChatItem, ToolStatus};
 use floem::keyboard::{Key, NamedKey};
-use floem::reactive::{create_effect, RwSignal, SignalGet, SignalUpdate, SignalWith};
+use floem::reactive::{create_effect, create_memo, RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::views::editor::command::CommandExecuted;
 use floem::views::editor::keypress::default_key_handler;
 use floem::views::editor::keypress::key::KeyInput;
@@ -362,16 +362,18 @@ fn receipt_card(state: AppState, i: usize) -> impl IntoView {
 /// Lines of output a closed card shows.
 const PREVIEW_LINES: usize = 8;
 
-/// Whether a card has more than it shows closed: output past the preview,
-/// or a diff past its first lines.
-fn has_more(tc: &e_agent::ToolCall) -> bool {
+/// Whether a card's output runs past the preview.
+fn output_has_more(tc: &e_agent::ToolCall) -> bool {
     tc.result
         .as_ref()
         .is_some_and(|r| r.lines().count() > PREVIEW_LINES)
-        || tc
-            .diffs
-            .iter()
-            .any(|d| crate::agent_diff::diff_lines(&d.old, &d.new, 1).len() > 12)
+}
+
+/// Whether a diff runs past the lines a closed card shows.
+fn diffs_have_more(diffs: &[e_agent::FileDiff]) -> bool {
+    diffs
+        .iter()
+        .any(|d| crate::agent_diff::diff_lines(&d.old, &d.new, 1).len() > 12)
 }
 
 /// Whether the output is no more than the diff above it says: a line per
@@ -387,11 +389,22 @@ fn diff_says_it(tc: &e_agent::ToolCall) -> bool {
 /// the head (▸) opens it to the whole output and diff.
 fn tool_card(state: AppState, i: usize) -> impl IntoView {
     let open = RwSignal::new(false);
-    let more = move || {
+    // The chat changes with every token streamed; a card's diffs only when an
+    // edit lands. Diffing them (and building their view) on every token froze
+    // a long chat, so it happens when they change.
+    let diffs_now = create_memo(move |_| {
         state.agent.chat.with(|c| match c.items.get(i) {
-            Some(ChatItem::Tool(tc)) => has_more(tc),
-            _ => false,
+            Some(ChatItem::Tool(tc)) => tc.diffs.clone(),
+            _ => Vec::new(),
         })
+    });
+    let diff_more = create_memo(move |_| diffs_now.with(|d| diffs_have_more(d)));
+    let more = move || {
+        diff_more.get()
+            || state.agent.chat.with(|c| match c.items.get(i) {
+                Some(ChatItem::Tool(tc)) => output_has_more(tc),
+                _ => false,
+            })
     };
     let header = label(move || {
         let arrow = match (more(), open.get()) {
@@ -440,16 +453,7 @@ fn tool_card(state: AppState, i: usize) -> impl IntoView {
         }
     });
 
-    let diffs = crate::agent_diff::diffs_view(
-        state,
-        move || {
-            state.agent.chat.with(|c| match c.items.get(i) {
-                Some(ChatItem::Tool(tc)) => tc.diffs.clone(),
-                _ => Vec::new(),
-            })
-        },
-        move || open.get(),
-    );
+    let diffs = crate::agent_diff::diffs_view(state, move || diffs_now.get(), move || open.get());
 
     let result = label(move || {
         state.agent.chat.with(|c| match c.items.get(i) {

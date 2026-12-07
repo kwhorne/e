@@ -226,7 +226,7 @@ pub fn laravel_map(state: AppState) -> impl IntoView {
                     let views = views.clone();
                     move || views.clone().into_iter().enumerate().collect::<Vec<_>>()
                 },
-                |(i, _)| *i,
+                |(i, it)| crate::row_key::row_key(*i, it),
                 move |(_, v)| {
                     let vname = v.clone();
                     card(v.clone(), false, true)

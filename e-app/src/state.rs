@@ -396,7 +396,7 @@ pub struct ReplaceConfirm {
 
 /// One executed write in the session log: the statement, and its reverse when
 /// one can be generated.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct WriteLogEntry {
     /// The connection it was written on, which its Undo runs on too.
     pub key: String,
@@ -1883,6 +1883,7 @@ impl AppState {
                 picking: RwSignal::new(false),
                 pulls: RwSignal::new(Vec::new()),
                 pulls_status: RwSignal::new(String::new()),
+                load: RwSignal::new(0),
             },
             git: GitPanel {
                 panel_open: RwSignal::new(false),

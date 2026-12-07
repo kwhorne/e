@@ -235,7 +235,7 @@ pub fn agent_log_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, (time, method, summary))| {
             stack((
                 label(move || time.clone())

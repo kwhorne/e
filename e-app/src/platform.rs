@@ -36,8 +36,10 @@ pub fn open_url(url: &str) {
     };
     #[cfg(target_os = "windows")]
     let cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", ""]).arg(url);
+        // Not `cmd /C start`: cmd reads `&`, `|`, `^` and `%` in the URL as
+        // its own, so a link with `&b=` ran `b=` as a command.
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler").arg(url);
         c
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

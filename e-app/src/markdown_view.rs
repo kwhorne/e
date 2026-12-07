@@ -343,7 +343,7 @@ pub fn markdown_body_selectable(text: &str) -> impl IntoView {
     };
     dyn_stack(
         move || blocks.clone().into_iter().enumerate().collect::<Vec<_>>(),
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, block)| block_view(block, ctx.clone()),
     )
     .style(|s| s.flex_col().width_full().gap(8.0))
@@ -475,7 +475,7 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
 
             let list = dyn_stack(
                 move || blocks.clone().into_iter().enumerate().collect::<Vec<_>>(),
-                |(i, _)| *i,
+                |(i, it)| crate::row_key::row_key(*i, it),
                 move |(_, block)| block_view(block, ctx.clone()),
             )
             .style(|s| {

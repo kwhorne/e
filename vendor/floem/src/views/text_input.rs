@@ -114,6 +114,10 @@ pub struct TextInput {
     is_focused: bool,
     last_pointer_down: Point,
     last_cursor_action_on: Instant,
+    /// A blink repaint is already scheduled: one at a time, and none while
+    /// the field isn't focused (each paint used to start another 500 ms loop
+    /// that never ended).
+    blink_pending: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -170,6 +174,7 @@ pub fn text_input(buffer: RwSignal<String>) -> TextInput {
         is_focused: false,
         last_pointer_down: Point::ZERO,
         last_cursor_action_on: Instant::now(),
+        blink_pending: Default::default(),
         on_enter: None,
     }
     .keyboard_navigable()
@@ -890,8 +895,17 @@ impl TextInput {
                 if handled_modifier_cmd {
                     return true;
                 }
-                let non_shift_mask = Modifiers::all().difference(Modifiers::SHIFT);
-                if event.modifiers.intersects(non_shift_mask) {
+                // A character typed with ⌥ (macOS) or AltGr is a character:
+                // on a Norwegian or German keyboard that is how `{ } [ ] | @ $ \`
+                // are written. Only ⌘ and Ctrl make a chord.
+                let mut typing = Modifiers::SHIFT | Modifiers::ALTGR;
+                if cfg!(target_os = "macos") {
+                    typing |= Modifiers::ALT;
+                }
+                if event
+                    .modifiers
+                    .intersects(Modifiers::all().difference(typing))
+                {
                     return false;
                 }
                 self.insert_text(ch)
@@ -1333,10 +1347,15 @@ impl View for TextInput {
             self.paint_selection_rect(&node_layout, cx);
         }
 
-        let id = self.id();
-        exec_after(Duration::from_millis(CURSOR_BLINK_INTERVAL_MS), move |_| {
-            id.request_paint();
-        });
+        if cx.app_state.is_focused(&self.id()) && !self.blink_pending.get() {
+            self.blink_pending.set(true);
+            let id = self.id();
+            let pending = self.blink_pending.clone();
+            exec_after(Duration::from_millis(CURSOR_BLINK_INTERVAL_MS), move |_| {
+                pending.set(false);
+                id.request_paint();
+            });
+        }
     }
 }
 

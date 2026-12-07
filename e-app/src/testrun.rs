@@ -259,11 +259,27 @@ fn kept_from_json(text: &str) -> Vec<TestCase> {
 
 /// Read one XML attribute off a tag.
 fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let key = format!("{name}=\"");
-    let start = tag.find(&key)? + key.len();
-    let rest = &tag[start..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+    // The attribute itself, not one ending in its name: `name="` is also
+    // the tail of `classname="`, which Vitest, Jest and pytest write first.
+    let key = format!("{name}=");
+    let mut from = 0;
+    while let Some(at) = tag[from..].find(&key).map(|i| i + from) {
+        from = at + key.len();
+        let own = tag[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || c == '<');
+        let rest = &tag[from..];
+        let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            continue;
+        };
+        if !own {
+            continue;
+        }
+        let rest = &rest[1..];
+        return rest.find(quote).map(|end| &rest[..end]);
+    }
+    None
 }
 
 /// XML entities that appear in failure messages.
@@ -418,6 +434,15 @@ mod tests {
 
     fn root() -> PathBuf {
         PathBuf::from("/app")
+    }
+
+    #[test]
+    fn an_attribute_is_not_the_tail_of_another() {
+        let tag = r#"<testcase classname="Orders" name="lists them" time='0.2'"#;
+        assert_eq!(attr(tag, "name"), Some("lists them"));
+        assert_eq!(attr(tag, "classname"), Some("Orders"));
+        assert_eq!(attr(tag, "time"), Some("0.2"));
+        assert_eq!(attr(r#"<testcase classname="Orders""#, "name"), None);
     }
 
     #[test]

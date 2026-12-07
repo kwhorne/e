@@ -216,8 +216,11 @@ pub fn compare(before: &RequestMetrics, after: &RequestMetrics) -> Comparison {
     };
     // "Broke" = the response went from OK to an error, a page became a
     // redirect (`200` → `302 /login` is fast and runs no queries, but serves
-    // nothing), or its shape changed.
-    let broke = (after.status >= 400 && before.status < 400)
+    // nothing), or its shape changed — or there was no response at all
+    // (status 0: the server crashed or refused the connection, which is fast
+    // and runs no queries too).
+    let broke = after.status == 0
+        || (after.status >= 400 && before.status < 400)
         || ((200..300).contains(&before.status) && (300..400).contains(&after.status))
         || shape_changed;
     let n1_introduced = n1_after && !n1_before;
@@ -741,6 +744,23 @@ mod tests {
         assert!(c.slower);
         assert_eq!(c.query_delta, 2);
         assert_eq!(c.verdict, Verdict::Regressed);
+    }
+
+    #[test]
+    fn no_response_is_broke_not_faster() {
+        let before = metrics_of(&RequestSample {
+            status: 200,
+            duration_ms: 120.0,
+            queries: vec![q("select * from orders", 3.0)],
+            response_shape: None,
+        });
+        let after = metrics_of(&RequestSample {
+            status: 0,
+            duration_ms: 1.0,
+            queries: vec![],
+            response_shape: None,
+        });
+        assert_eq!(compare(&before, &after).verdict, Verdict::Broke);
     }
 
     #[test]

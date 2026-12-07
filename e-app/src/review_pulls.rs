@@ -60,6 +60,9 @@ impl AppState {
         // Its sign-offs aren't the session's.
         self.review.changeset.set(e_review::Changeset::default());
         self.review.flags.set(Vec::new());
+        // Whatever is still being read is for what was shown before.
+        self.review.load.update(|n| *n += 1);
+        self.review.busy.set(false);
         self.refresh_review();
     }
 
@@ -70,6 +73,9 @@ impl AppState {
         self.review.picking.set(false);
         self.review.changeset.set(e_review::Changeset::default());
         self.review.flags.set(Vec::new());
+        // Whatever is still being read is for what was shown before.
+        self.review.load.update(|n| *n += 1);
+        self.review.busy.set(false);
         self.refresh_review();
     }
 
@@ -93,7 +99,11 @@ impl AppState {
         let project = self.root.get_untracked();
         let rules = self.project.rules.get_untracked();
         let rules_root = self.agent_project_root();
+        let (load, asked) = (self.review.load, self.review.load.get_untracked());
         let send = create_ext_action(self.cx, move |res: PullResult| {
+            if load.get_untracked() != asked {
+                return;
+            }
             busy.set(false);
             match res {
                 Ok((diff, more, why)) => {

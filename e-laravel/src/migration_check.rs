@@ -850,6 +850,9 @@ pub enum DryRun {
     /// Not tried: the database commits schema changes as it makes them
     /// (MySQL, MariaDB), so a rollback couldn't undo them.
     NotTransactional { driver: String },
+    /// Not tried: the app runs as production, or its database isn't on this
+    /// machine (the same guard as inline evaluation). `why` says which.
+    Refused { why: String },
 }
 
 /// The PHP behind [`dry_run`]. The migration's path is `$argv[1]`.
@@ -857,10 +860,18 @@ const DRY_RUN_PHP: &str = r#"
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+{guard}
 $out = ['driver' => '', 'ran' => false, 'steps' => [], 'step' => null, 'error' => null];
 try {
     $m = require $argv[1];
     $name = $m->getConnection();
+    // Never against production or a database elsewhere: a rollback doesn't
+    // undo a lock held on it, or what the migration sends out.
+    $why = __e_refuses($app) ?? ($name ? __e_refuses_connection($name) : null);
+    if ($why !== null) {
+        echo "\n__E_DRY_RUN__" . json_encode(['refused' => $why]);
+        exit;
+    }
     if ($name) { Illuminate\Support\Facades\DB::setDefaultConnection($name); }
     $db = Illuminate\Support\Facades\DB::connection();
     $out['driver'] = $db->getDriverName();
@@ -901,7 +912,12 @@ pub fn dry_run(root: &std::path::Path, file: &std::path::Path) -> Result<DryRun,
     let file = file.to_string_lossy();
     let out = crate::phptools::php(
         root,
-        &["-r", DRY_RUN_PHP, "--", &file],
+        &[
+            "-r",
+            &DRY_RUN_PHP.replace("{guard}", crate::inline_eval::GUARD_PHP),
+            "--",
+            &file,
+        ],
         std::time::Duration::from_secs(60),
     )?;
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -921,6 +937,10 @@ pub fn dry_run(root: &std::path::Path, file: &std::path::Path) -> Result<DryRun,
 
 fn read_dry_run(v: &serde_json::Value) -> DryRun {
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let refused = s("refused");
+    if !refused.is_empty() {
+        return DryRun::Refused { why: refused };
+    }
     let driver = s("driver");
     if !matches!(driver.as_str(), "pgsql" | "sqlite") && !driver.is_empty() {
         return DryRun::NotTransactional { driver };
@@ -1327,6 +1347,40 @@ mod tests {
                 error: "column \"bio\" does not exist".into()
             }
         );
+        assert_eq!(
+            read_dry_run(
+                &json!({"refused": "its database is on db.example.com, not this machine"})
+            ),
+            DryRun::Refused {
+                why: "its database is on db.example.com, not this machine".into()
+            }
+        );
+    }
+
+    /// The guard is in the PHP the dry run runs, and that PHP still parses.
+    #[test]
+    fn the_dry_run_php_carries_the_guard() {
+        let php = DRY_RUN_PHP.replace("{guard}", crate::inline_eval::GUARD_PHP);
+        assert!(php.contains("function __e_refuses_connection"));
+        assert!(php.contains("__e_refuses($app)"));
+        assert!(!php.contains("{guard}"));
+        if let Ok(out) = std::process::Command::new("php")
+            .args(["-l", "-d", "display_errors=1"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                c.stdin
+                    .take()
+                    .unwrap()
+                    .write_all(format!("<?php\n{php}").as_bytes())?;
+                c.wait_with_output()
+            })
+        {
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{said}");
+        }
     }
 
     #[test]

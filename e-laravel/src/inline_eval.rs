@@ -345,6 +345,7 @@ pub fn runner(root: &Path, scratch: &Path, context: &str, code: &str, explain: b
     }
     let source = format!("{context}\nreturn ({code});");
     RUNNER
+        .replace("{guard}", GUARD_PHP)
         .replace("{autoload}", &quoted(&root.join("vendor/autoload.php")))
         .replace("{bootstrap}", &quoted(&root.join("bootstrap/app.php")))
         .replace("{scratch}", &quoted(scratch))
@@ -353,10 +354,10 @@ pub fn runner(root: &Path, scratch: &Path, context: &str, code: &str, explain: b
         .replace("{source}", &format!("<<<'{tag}'\n{source}\n{tag}"))
 }
 
-const RUNNER: &str = r#"<?php
-require {autoload};
-$__eApp = require {bootstrap};
-
+/// Whether the app's database may be touched: `__e_refuses($app)` and
+/// `__e_refuses_connection($name)` say why not, or `null`. Shared with the
+/// migration dry run.
+pub(crate) const GUARD_PHP: &str = r#"
 // Why a database connection must not be touched, from what the app is
 // configured with — not what `.env` says: a cached config ignores it. Fails
 // closed: a guard that can't tell says no.
@@ -421,7 +422,13 @@ function __e_refuses($app): ?string {
         return 'its environment could not be read (' . $e->getMessage() . ')';
     }
 }
+"#;
 
+const RUNNER: &str = r#"<?php
+require {autoload};
+$__eApp = require {bootstrap};
+
+{guard}
 // Files: what a disk holds is read as it is, what the expression writes goes
 // to a scratch copy beside it (and what it deletes is only marked gone), so
 // it reads back its own writes and nothing reaches the real files. The

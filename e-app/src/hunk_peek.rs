@@ -378,7 +378,7 @@ pub fn hunk_peek_view(state: AppState) -> impl IntoView {
                 rows.into_iter().enumerate().collect()
             })
         },
-        |(i, _)| *i,
+        |(i, row)| (*i, row.clone()),
         move |(_, row)| {
             label(move || row.clone()).style(|s| {
                 s.font_family(theme::mono_family())

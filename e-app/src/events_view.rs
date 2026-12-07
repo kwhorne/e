@@ -43,7 +43,7 @@ pub fn event_graph_panel(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, node)| {
             let event = node.event.clone();
             let event_file = node.event_file.clone();
@@ -75,7 +75,7 @@ pub fn event_graph_panel(state: AppState) -> impl IntoView {
                     let ls = node.listeners.clone();
                     move || ls.clone().into_iter().enumerate().collect::<Vec<_>>()
                 },
-                |(i, _)| *i,
+                |(i, it)| crate::row_key::row_key(*i, it),
                 move |(_, (name, file))| {
                     let text = format!("    → {name}");
                     let f = file.clone();

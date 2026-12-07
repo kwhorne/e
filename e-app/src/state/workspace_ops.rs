@@ -213,6 +213,7 @@ impl AppState {
             }
         }
         self.load_laravel();
+        self.load_db_schema_cache();
         crate::toast::post("Project trusted");
     }
 
@@ -313,20 +314,34 @@ impl AppState {
             return;
         }
 
-        // Otherwise ask for administrator privileges via osascript.
-        let script = format!(
-            "do shell script \"mkdir -p /usr/local/bin && ln -sf '{}' '{}'\" with administrator privileges",
-            exe.display(),
-            target
-        );
-        match std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(&script)
-            .status()
+        // Otherwise ask for administrator privileges via osascript (macOS).
+        // The paths go in as arguments, quoted by AppleScript itself: put in
+        // the script's text, a `'` or `"` in the app's path broke it — as
+        // root.
+        #[cfg(target_os = "macos")]
         {
-            Ok(s) if s.success() => Self::notify("Installed: run `e .` from any directory."),
-            _ => Self::notify("Could not install the `e` command (permission denied)."),
+            let status = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "do shell script \"mkdir -p /usr/local/bin && ln -sf \" & quoted form of (item 1 of argv) & \" \" & quoted form of (item 2 of argv) with administrator privileges",
+                    "-e",
+                    "end run",
+                ])
+                .arg(&exe)
+                .arg(target)
+                .status();
+            match status {
+                Ok(s) if s.success() => Self::notify("Installed: run `e .` from any directory."),
+                _ => Self::notify("Could not install the `e` command (permission denied)."),
+            }
         }
+        #[cfg(not(target_os = "macos"))]
+        Self::notify(&format!(
+            "Could not write {target}. Run: sudo ln -sf '{}' {target}",
+            exe.display()
+        ));
     }
 
     /// Say `message` in the window, and on the desktop too while the window

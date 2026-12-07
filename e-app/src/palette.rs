@@ -266,6 +266,7 @@ pub fn palette(state: AppState) -> impl IntoView {
         run(results[idx].clone());
     };
 
+    let clicked_inside = RwSignal::new(false);
     let input = text_input(query)
         // Static: `placeholder` is not reactive, and the tab bar above already
         // says which source you are in.
@@ -284,6 +285,14 @@ pub fn palette(state: AppState) -> impl IntoView {
         })
         .on_event_stop(floem::event::EventListener::FocusLost, move |_| {
             floem::action::exec_after(std::time::Duration::from_millis(150), move |_| {
+                // A click inside the box (a source tab, a row) takes the
+                // focus too, and is no reason to close: the backdrop closes
+                // on a click outside. Typing goes back to the field.
+                if clicked_inside.get_untracked() {
+                    clicked_inside.set(false);
+                    focus_pulse.update(|x| *x += 1);
+                    return;
+                }
                 if state.ui.palette_open.get_untracked() {
                     state.ui.palette_open.set(false);
                 }
@@ -427,6 +436,9 @@ pub fn palette(state: AppState) -> impl IntoView {
                 .border(1.0)
                 .border_color(theme::border())
                 .border_radius(8.0)
+        })
+        .on_event_cont(floem::event::EventListener::PointerDown, move |_| {
+            clicked_inside.set(true)
         })
         .on_click_stop(|_| {});
 

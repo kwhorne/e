@@ -15,7 +15,7 @@ use e_db::ColumnInfo;
 use crate::eloquent::{pluralize, snake_case};
 use crate::inertia::page_roots;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Prop {
     pub key: String,
     pub ty: String,
@@ -37,7 +37,7 @@ pub struct Contract {
 }
 
 /// A form's fields checked against the validation rules of its FormRequest.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FormContract {
     pub route: String,
     pub request_class: Option<String>,

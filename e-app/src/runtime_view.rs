@@ -206,7 +206,7 @@ fn request_row(state: AppState, r: RuntimeReq) -> impl IntoView {
                 Vec::new()
             }
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, line)| detail_row(state, line),
     )
     .style(|s| s.flex_col().width_full().padding_bottom(4.0));

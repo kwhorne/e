@@ -1119,7 +1119,7 @@ pub fn model_wizard_panel(state: AppState) -> impl IntoView {
             };
             items.into_iter().enumerate().collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, (is_error, text))| {
             label(move || text.clone()).style(move |s| {
                 s.font_family(theme::mono_family())

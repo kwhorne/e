@@ -239,7 +239,7 @@ fn term_pane(state: AppState, pane_idx: u8) -> impl IntoView {
             }
             rects.into_iter().enumerate().collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, (li, col, w, r, g, b))| {
             let (cw, lh) = char_size();
             empty().style(move |s| {

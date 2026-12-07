@@ -25,7 +25,7 @@ const KINDS: &[&str] = &[
     "morphTo",
 ];
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Relation {
     pub kind: String,
     pub method: String,
@@ -36,7 +36,7 @@ pub struct Relation {
     pub ok: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ModelNode {
     pub name: String,
     pub table: String,

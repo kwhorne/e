@@ -105,6 +105,8 @@ pub fn picker_overlay(state: AppState) -> impl IntoView {
         state.jump_to(&it.uri, it.line as usize, it.char as usize);
     };
 
+    let clicked_inside = RwSignal::new(false);
+    let replace_focused = RwSignal::new(false);
     let input = text_input(p.query)
         .placeholder("Search…")
         .on_enter(accept)
@@ -120,7 +122,17 @@ pub fn picker_overlay(state: AppState) -> impl IntoView {
         })
         .on_event_stop(floem::event::EventListener::FocusLost, move |_| {
             floem::action::exec_after(std::time::Duration::from_millis(150), move |_| {
-                if p.open.get_untracked() {
+                // A click inside the box (the Replace field, Aa, Replace All)
+                // takes the focus too, and is no reason to close: the
+                // backdrop closes on a click outside.
+                if clicked_inside.get_untracked() {
+                    clicked_inside.set(false);
+                    if !replace_focused.get_untracked() {
+                        focus_pulse.update(|x| *x += 1);
+                    }
+                    return;
+                }
+                if p.open.get_untracked() && !replace_focused.get_untracked() {
                     p.open.set(false);
                 }
             });
@@ -150,7 +162,7 @@ pub fn picker_overlay(state: AppState) -> impl IntoView {
 
     let rows = dyn_stack(
         displayed,
-        |(i, _)| *i,
+        |(i, it)| (*i, it.label.clone(), it.detail.clone()),
         move |(i, it)| {
             let detail = it.detail.clone();
             stack((
@@ -214,7 +226,25 @@ pub fn picker_overlay(state: AppState) -> impl IntoView {
                 .padding_horiz(8.0)
                 .border(1.0)
                 .border_radius(4.0)
-        });
+        })
+        .on_event_cont(floem::event::EventListener::FocusGained, move |_| {
+            replace_focused.set(true)
+        })
+        .on_event_cont(floem::event::EventListener::FocusLost, move |_| {
+            replace_focused.set(false);
+            // Clicked Aa or Replace All: typing goes back to the search.
+            floem::action::exec_after(std::time::Duration::from_millis(150), move |_| {
+                if clicked_inside.get_untracked() && !replace_focused.get_untracked() {
+                    clicked_inside.set(false);
+                    focus_pulse.update(|x| *x += 1);
+                }
+            });
+        })
+        .on_key_down(
+            Key::Named(NamedKey::Escape),
+            |_| true,
+            move |_| p.open.set(false),
+        );
     let replace_btn = label(|| "Replace All".to_string())
         .style(|s| {
             s.padding_horiz(12.0)
@@ -253,6 +283,9 @@ pub fn picker_overlay(state: AppState) -> impl IntoView {
                 .border(1.0)
                 .border_color(theme::border())
                 .border_radius(8.0)
+        })
+        .on_event_cont(floem::event::EventListener::PointerDown, move |_| {
+            clicked_inside.set(true)
         })
         .on_click_stop(|_| {});
 

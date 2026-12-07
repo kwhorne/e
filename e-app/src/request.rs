@@ -218,7 +218,7 @@ pub fn request_view(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, (sql, dur))| {
             stack((
                 label(move || sql.clone()).style(|s| {
@@ -296,7 +296,7 @@ pub fn request_view(state: AppState) -> impl IntoView {
                 .enumerate()
                 .collect::<Vec<_>>()
         },
-        |(i, _)| *i,
+        |(i, it)| crate::row_key::row_key(*i, it),
         move |(_, (depth, text))| {
             let indent = 10.0 + depth as f64 * 14.0;
             label(move || text.clone()).style(move |s| {

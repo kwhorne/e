@@ -261,13 +261,14 @@ impl AppState {
         let root = self.root.get_untracked();
         is_migration(&root, path)
             && e_db::from_env(&root).is_some_and(|c| {
-                matches!(
-                    e_laravel::migration_check::Engine::from_name(&c.engine),
-                    Some(
-                        e_laravel::migration_check::Engine::Postgres
-                            | e_laravel::migration_check::Engine::Sqlite
+                !c.looks_like_prod()
+                    && matches!(
+                        e_laravel::migration_check::Engine::from_name(&c.engine),
+                        Some(
+                            e_laravel::migration_check::Engine::Postgres
+                                | e_laravel::migration_check::Engine::Sqlite
+                        )
                     )
-                )
             })
     }
 
@@ -284,6 +285,16 @@ impl AppState {
         };
         if buf.dirty.get_untracked() {
             Self::notify("Save the migration first: the dry run runs the file on disk");
+            return;
+        }
+        // It boots the app and runs the migration: a trusted project, and a
+        // database that is this machine's (the PHP side asks the app again).
+        if !self.trusted.get_untracked() {
+            Self::notify("Trust the project first: the dry run boots the app");
+            return;
+        }
+        if e_db::from_env(&root).is_none_or(|c| c.looks_like_prod()) {
+            Self::notify("No dry run: the database doesn't look local");
             return;
         }
         let app = *self;
@@ -326,6 +337,7 @@ impl AppState {
                         "No dry run on {driver}: it commits schema changes as it makes them, \
                          so a rollback couldn't undo them"
                     )),
+                    Ok(DryRun::Refused { why }) => Self::notify(&format!("No dry run: {why}")),
                     Err(e) => Self::notify(&format!("Dry run couldn't start: {e}")),
                 }
             },

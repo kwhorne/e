@@ -399,8 +399,15 @@ fn install_bundle(base: &str, version: &str, bundle: &Path) -> Result<()> {
         verify_bundle(&new_app, version, SIGNED_BY_E)?;
         swap_bundle(bundle, &new_app, &stage.join("previous.app"))
     })();
-    let _ = std::fs::remove_dir_all(&stage);
-    result
+    // When putting the old app back failed too, the stage holds the only
+    // copy of it: keep it, and say where.
+    if bundle.exists() {
+        let _ = std::fs::remove_dir_all(&stage);
+        result
+    } else {
+        let kept = stage.join("previous.app");
+        result.with_context(|| format!("the previous app is kept at {}", kept.display()))
+    }
 }
 
 /// Check that `app` satisfies the code-signing `requirement` — every file in
@@ -459,7 +466,14 @@ fn swap_bundle(current: &Path, new: &Path, aside: &Path) -> Result<()> {
     std::fs::rename(current, aside)
         .with_context(|| format!("moving {} aside", current.display()))?;
     if let Err(e) = std::fs::rename(new, current) {
-        let _ = std::fs::rename(aside, current);
+        if let Err(back) = std::fs::rename(aside, current) {
+            return Err(e).with_context(|| {
+                format!(
+                    "putting the new app at {} (and the old one back: {back})",
+                    current.display()
+                )
+            });
+        }
         return Err(e).with_context(|| format!("putting the new app at {}", current.display()));
     }
     // Let LaunchServices see the new bundle's Info.plist.

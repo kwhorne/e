@@ -317,8 +317,11 @@ fn pane(state: AppState, pane_idx: u8) -> impl IntoView {
                     if handle_shortcut(state, key, Some(physical), mods) {
                         return CommandExecuted::Yes;
                     }
-                    // Auto-pairing for plain typed brackets/quotes.
-                    if !mods.meta() && !mods.control() && !mods.alt() {
+                    // Auto-pairing for plain typed brackets/quotes — and on
+                    // macOS those typed with ⌥, as `[ ] { }` are on a
+                    // Norwegian keyboard (⌥ chords were handled above).
+                    if !mods.meta() && !mods.control() && (cfg!(target_os = "macos") || !mods.alt())
+                    {
                         match key {
                             floem::keyboard::Key::Character(s) if s.chars().count() == 1 => {
                                 let ch = s.chars().next().unwrap();

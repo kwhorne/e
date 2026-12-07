@@ -119,10 +119,11 @@ impl TextDocument {
         self.buffer.with_untracked(|b| b.rev())
     }
 
-    /// (e) Whether this document's own history has an edit to undo, and one
-    /// to redo. `e` falls back to its saved undo tree when it hasn't.
-    pub fn can_undo_redo(&self) -> (bool, bool) {
-        self.buffer.with_untracked(|b| (b.can_undo(), b.can_redo()))
+    /// (e) How far into its own history this document is: 1 with nothing to
+    /// undo, one more for each undo group applied. `e` hands ⌘Z over to its
+    /// saved undo tree below a depth it notes.
+    pub fn undo_depth(&self) -> usize {
+        self.buffer.with_untracked(|b| b.undo_depth())
     }
 
     fn update_cache_rev(&self) {

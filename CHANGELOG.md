@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`⌘Z` no longer goes forward in time after typing in the saved history.**
+  Having stepped back into the saved history with `⌘Z`, typing something and
+  then pressing `⌘Z` a few times undid the typing and then went *forward*
+  again, re-doing the steps you had just undone (`one` → type ` four` → `⌘Z`
+  → `one` → `⌘Z` → `one two`). `⌘Z` now undoes the typing and goes on back
+  through the saved history from where you were. The same goes for `⌘Z`
+  after a jump in the Undo Tree panel: it now steps back from the step you
+  jumped to, instead of undoing the jump.
+
 ## [0.34.1] - 2026-12-07
 
 ### Fixed

@@ -209,6 +209,7 @@ impl AppState {
         let now = buf.doc.text().to_string();
         let (start, old_end, new_end) = changed_span(&now, text);
         if start == old_end && start == new_end {
+            Self::set_tree_floor(buf);
             return;
         }
         buf.undo_nav.set(true);
@@ -218,6 +219,7 @@ impl AppState {
         // back with it.
         buf.doc.edit(&mut it, EditType::Other);
         buf.undo_nav.set(false);
+        Self::set_tree_floor(buf);
         if let Some(editor) = buf.editor.get_untracked() {
             editor
                 .cursor
@@ -236,14 +238,23 @@ impl AppState {
         }
     }
 
-    /// ⌘Z (`redo`: ⌘⇧Z) where the editor's own history has nothing left:
-    /// right after the file is opened — a restart — it is empty, while the
-    /// undo tree kept on disk goes further back. Returns whether it acted;
-    /// otherwise the editor undoes as usual.
+    /// The editor's history hands over to the tree here: at the tree's
+    /// current node, with the editor as deep in its own history as it is now.
+    fn set_tree_floor(buf: &Buffer) {
+        let node = buf.undo.borrow().current_id();
+        buf.tree_floor.set((node, buf.doc.undo_depth()));
+    }
+
+    /// ⌘Z (`redo`: ⌘⇧Z) where the editor's own history has nothing left
+    /// to undo: right after the file is opened — a restart — it is empty,
+    /// while the undo tree kept on disk goes further back. Returns whether
+    /// it acted; otherwise the editor undoes as usual.
     ///
     /// Once a step went through the tree, the next ones do too, until the
-    /// next edit: the editor's history now holds the tree's step as an edit
-    /// of its own, and undoing that would go the wrong way.
+    /// next edit. The editor's history holds each tree step as an edit of
+    /// its own, and undoing one would go forward in time: so after typing
+    /// that follows a tree step, the editor undoes only that typing (down to
+    /// `tree_floor`), and the tree goes on back from the step.
     pub(crate) fn history_step(&self, redo: bool) -> bool {
         let Some(buf) = self.active_buffer() else {
             return false;
@@ -252,19 +263,20 @@ impl AppState {
             return false;
         }
         if !buf.in_tree.get() {
-            let (can_undo, _) = buf.doc.can_undo_redo();
+            let (floor_node, floor_depth) = buf.tree_floor.get();
             // Redo stays the editor's until the tree took a step back; and
-            // so does undo while it has its own.
-            if redo || can_undo {
+            // so does undo while it has edits of its own since the floor.
+            if redo || buf.doc.undo_depth() > floor_depth {
                 return false;
             }
-            // All of this session undone: the text is as it opened. The
+            // Everything since the floor undone: the text is as it was there
+            // (as the file opened, or as the last tree step left it). The
             // tree goes back from there, not from where its own recording
-            // of this session's edits left it.
-            let at_open = {
+            // of the edits since left it.
+            let at_floor = {
                 let mut t = buf.undo.borrow_mut();
                 let was = t.current_id();
-                t.goto(buf.opened_at);
+                t.goto(floor_node);
                 let same = t.current_text() == buf.doc.text().to_string();
                 if !same {
                     // (Pruned away, or something else changed the text.)
@@ -272,7 +284,7 @@ impl AppState {
                 }
                 same
             };
-            if !at_open {
+            if !at_floor {
                 return false;
             }
         }

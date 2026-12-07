@@ -651,14 +651,11 @@ impl Buffer {
         (text, delta, inval_lines, cursor_before, cursor_after)
     }
 
-    /// (e) Whether there is an edit to undo: `do_undo` would do something.
-    pub fn can_undo(&self) -> bool {
-        self.cur_undo > 1
-    }
-
-    /// (e) Whether there is an undone edit to redo.
-    pub fn can_redo(&self) -> bool {
-        self.cur_undo < self.live_undos.len()
+    /// (e) How far into its history the buffer is: 1 with nothing to undo,
+    /// one more for each undo group applied. `do_undo` takes it down by one;
+    /// an edit that starts a new group, or `do_redo`, takes it up by one.
+    pub fn undo_depth(&self) -> usize {
+        self.cur_undo
     }
 
     pub fn do_undo(&mut self) -> Option<(Rope, RopeDelta, InvalLines, Option<CursorMode>)> {

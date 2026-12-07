@@ -107,8 +107,10 @@ months is forgotten.
 
 **`⌘Z` goes on into it.** Once this session's edits are undone — or straight
 away, after a restart — `⌘Z` steps back through the saved history, and
-`⌘⇧Z` forward again, until you type. A jump changes only what differs and
-puts the caret there. Files over 1 MB keep no tree; `⌘Z` undoes this
+`⌘⇧Z` forward again, until you type. `⌘Z` on what you type then undoes
+that typing first, and goes on back through the tree from the step you were
+at — as it does after a jump in the panel. A jump changes only what differs
+and puts the caret there. Files over 1 MB keep no tree; `⌘Z` undoes this
 session's edits there.
 
 ## Rename

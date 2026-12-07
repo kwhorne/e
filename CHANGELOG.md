@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`⌘Z` works after a restart.** The undo history saved with each file was
+  restored, but `⌘Z` only used the editor's own history, which starts empty
+  when the file is opened. Now, once the current session has nothing left to
+  undo, `⌘Z` steps back through the saved history and `⌘⇧Z` forward again,
+  until you type.
+- **The saved history keeps up with the file.** It is written when the file
+  is saved, as well as while you type (at most every 1.5 s), so the last
+  edits before a quit are no longer missing from it.
+- **A jump in the Undo Tree changes only what differs** and puts the caret
+  there. It used to replace the whole text, which sent the caret and the view
+  to the top. Typing after a jump is its own `⌘Z` step, not merged into the
+  jump.
+- **The Undo Tree panel does no work while it is closed** (it walked up to
+  500 steps on every keystroke). The ● for the current step now follows you;
+  it used to stay on the step that was current when the panel was first
+  drawn.
+- **A panic on a background thread no longer takes the editor down with
+  it.** Language servers, debuggers, agents and database connections share
+  state behind locks, and every later use of a lock held by a thread that
+  panicked was a crash of its own. They now carry on with that state.
+
 ## [0.34.0] - 2026-12-07
 
 ### Fixed

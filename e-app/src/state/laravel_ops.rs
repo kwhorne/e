@@ -195,8 +195,10 @@ impl AppState {
         self.editor.undo_open.update(|o| *o = !*o);
     }
 
-    /// Replace the active buffer's whole text with `text` from the undo tree,
-    /// suppressing re-recording of our own edit.
+    /// Put the active buffer's text at `text` from the undo tree, without
+    /// recording that back into the tree. Only the part that differs is
+    /// replaced, and the caret goes to the end of it — replacing the whole
+    /// text left the caret at the top and the view with it.
     pub(crate) fn undo_apply(&self, buf: &Buffer, text: &str) {
         // A very large file keeps no history tree (see the buffer's setup):
         // its empty root would replace the file with nothing.
@@ -204,15 +206,93 @@ impl AppState {
             Self::notify("Undo history isn't kept for files over 1 MB; ⌘Z still undoes");
             return;
         }
+        let now = buf.doc.text().to_string();
+        let (start, old_end, new_end) = changed_span(&now, text);
+        if start == old_end && start == new_end {
+            return;
+        }
         buf.undo_nav.set(true);
-        let len = buf.doc.text().len();
-        let mut it = std::iter::once((Selection::region(0, len), text));
-        buf.doc.edit(&mut it, EditType::InsertChars);
+        let mut it = std::iter::once((Selection::region(start, old_end), &text[start..new_end]));
+        // Not `InsertChars`: the editor's history would merge typing that
+        // follows into this step, and ⌘Z on that typing would take the step
+        // back with it.
+        buf.doc.edit(&mut it, EditType::Other);
         buf.undo_nav.set(false);
+        if let Some(editor) = buf.editor.get_untracked() {
+            editor
+                .cursor
+                .set(floem::views::editor::core::cursor::Cursor::new(
+                    floem::views::editor::core::cursor::CursorMode::Insert(Selection::caret(
+                        new_end,
+                    )),
+                    None,
+                    None,
+                ));
+        }
         buf.doc.cache_rev().update(|r| *r += 1);
         self.editor.undo_rev.update(|r| *r += 1);
         if let Some(p) = &buf.file.path {
             buf.undo.borrow().save(&undo_store_path(p));
+        }
+    }
+
+    /// ⌘Z (`redo`: ⌘⇧Z) where the editor's own history has nothing left:
+    /// right after the file is opened — a restart — it is empty, while the
+    /// undo tree kept on disk goes further back. Returns whether it acted;
+    /// otherwise the editor undoes as usual.
+    ///
+    /// Once a step went through the tree, the next ones do too, until the
+    /// next edit: the editor's history now holds the tree's step as an edit
+    /// of its own, and undoing that would go the wrong way.
+    pub(crate) fn history_step(&self, redo: bool) -> bool {
+        let Some(buf) = self.active_buffer() else {
+            return false;
+        };
+        if buf.large {
+            return false;
+        }
+        if !buf.in_tree.get() {
+            let (can_undo, _) = buf.doc.can_undo_redo();
+            // Redo stays the editor's until the tree took a step back; and
+            // so does undo while it has its own.
+            if redo || can_undo {
+                return false;
+            }
+            // All of this session undone: the text is as it opened. The
+            // tree goes back from there, not from where its own recording
+            // of this session's edits left it.
+            let at_open = {
+                let mut t = buf.undo.borrow_mut();
+                let was = t.current_id();
+                t.goto(buf.opened_at);
+                let same = t.current_text() == buf.doc.text().to_string();
+                if !same {
+                    // (Pruned away, or something else changed the text.)
+                    t.goto(was);
+                }
+                same
+            };
+            if !at_open {
+                return false;
+            }
+        }
+        let step = {
+            let mut t = buf.undo.borrow_mut();
+            if redo {
+                t.redo()
+            } else {
+                t.undo()
+            }
+        };
+        match step {
+            Some(text) => {
+                buf.in_tree.set(true);
+                self.undo_apply(&buf, &text);
+                true
+            }
+            // At the end of the tree: nothing to do, and not the editor's
+            // turn either while stepping through it.
+            None => buf.in_tree.get(),
         }
     }
 
@@ -885,5 +965,44 @@ impl AppState {
                 ..Default::default()
             })
             .collect()
+    }
+}
+
+/// Where `a` and `b` differ: the byte range `start..a_end` of `a` that
+/// becomes `start..b_end` of `b`, on character boundaries.
+pub(crate) fn changed_span(a: &str, b: &str) -> (usize, usize, usize) {
+    let mut start = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    while !a.is_char_boundary(start) || !b.is_char_boundary(start) {
+        start -= 1;
+    }
+    let max_tail = (a.len() - start).min(b.len() - start);
+    let mut tail = a
+        .bytes()
+        .rev()
+        .zip(b.bytes().rev())
+        .take(max_tail)
+        .take_while(|(x, y)| x == y)
+        .count();
+    while !a.is_char_boundary(a.len() - tail) || !b.is_char_boundary(b.len() - tail) {
+        tail -= 1;
+    }
+    (start, a.len() - tail, b.len() - tail)
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::changed_span;
+
+    #[test]
+    fn only_the_changed_part_is_replaced() {
+        assert_eq!(changed_span("abcdef", "abXdef"), (2, 3, 3));
+        assert_eq!(changed_span("abc", "abc"), (3, 3, 3));
+        assert_eq!(changed_span("ab", "abab"), (2, 2, 4));
+        assert_eq!(changed_span("abab", "ab"), (2, 4, 2));
+        assert_eq!(changed_span("", "x"), (0, 0, 1));
+        // Never inside a character: `é` and `è` share their first byte.
+        let (a, b) = ("café", "cafè");
+        let (s, ae, be) = changed_span(a, b);
+        assert_eq!((&a[s..ae], &b[s..be]), ("é", "è"));
     }
 }

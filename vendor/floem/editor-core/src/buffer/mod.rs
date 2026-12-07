@@ -651,6 +651,16 @@ impl Buffer {
         (text, delta, inval_lines, cursor_before, cursor_after)
     }
 
+    /// (e) Whether there is an edit to undo: `do_undo` would do something.
+    pub fn can_undo(&self) -> bool {
+        self.cur_undo > 1
+    }
+
+    /// (e) Whether there is an undone edit to redo.
+    pub fn can_redo(&self) -> bool {
+        self.cur_undo < self.live_undos.len()
+    }
+
     pub fn do_undo(&mut self) -> Option<(Rope, RopeDelta, InvalLines, Option<CursorMode>)> {
         if self.cur_undo <= 1 {
             return None;

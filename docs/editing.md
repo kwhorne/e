@@ -105,6 +105,12 @@ buffer to that state ("time travel"). The tree is saved per file under
 step's edit rather than a copy of the file, and a history not touched in two
 months is forgotten.
 
+**`⌘Z` goes on into it.** Once this session's edits are undone — or straight
+away, after a restart — `⌘Z` steps back through the saved history, and
+`⌘⇧Z` forward again, until you type. A jump changes only what differs and
+puts the caret there. Files over 1 MB keep no tree; `⌘Z` undoes this
+session's edits there.
+
 ## Rename
 
 Press **`F2`** to rename every whole-word occurrence of the identifier under the

@@ -1163,7 +1163,10 @@ mod tests {
     struct Wire(Arc<Mutex<Vec<u8>>>);
     impl Write for Wire {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(b);
             Ok(b.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -1172,7 +1175,13 @@ mod tests {
     }
     impl Wire {
         fn sent(&self) -> Vec<Value> {
-            let text = String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap();
+            let text = String::from_utf8(std::mem::take(
+                &mut *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ))
+            .unwrap();
             text.lines()
                 .map(|l| serde_json::from_str(l).unwrap())
                 .collect()

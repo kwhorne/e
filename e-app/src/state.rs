@@ -547,6 +547,12 @@ pub struct Buffer {
     /// When set, a text change is caused by undo-tree navigation, so it must
     /// not be recorded back into the tree.
     pub undo_nav: Rc<std::cell::Cell<bool>>,
+    /// The undo-tree node the file opened at: where the editor's own
+    /// history begins, and the tree's older history goes on from.
+    pub opened_at: usize,
+    /// The last ⌘Z / ⌘⇧Z went through the undo tree, so the next ones do
+    /// too, until the next edit (see `AppState::history_step`).
+    pub in_tree: Rc<std::cell::Cell<bool>>,
     /// Tab width for this buffer (from `.editorconfig`, else the global setting).
     pub tab_width: usize,
     /// Resolved EditorConfig properties for this file's path.

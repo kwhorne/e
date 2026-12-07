@@ -272,7 +272,7 @@ impl AppState {
         });
         let abs = root.join(path);
         if abs.is_file() {
-            self.jump_to(&format!("file://{}", abs.display()), line.max(1), 1);
+            self.jump_to_line(&abs, line, 1);
         }
     }
 

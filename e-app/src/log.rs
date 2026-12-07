@@ -103,7 +103,7 @@ pub fn laravel_log_panel(state: AppState) -> impl IntoView {
                 })
                 .on_click_stop(move |_| {
                     if let Some((path, ln)) = &frame {
-                        state.jump_to(&format!("file://{path}"), ln.saturating_sub(1), 0);
+                        state.jump_to_line(std::path::Path::new(path), *ln, 1);
                     }
                 })
         },

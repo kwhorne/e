@@ -139,14 +139,72 @@ pub fn command_for(key: &Key, physical: Option<&PhysicalKey>, mods: Modifiers) -
     if !(mods.meta() || mods.control() || mods.alt()) {
         return None;
     }
-    let name = physical.and_then(physical_name)?;
-    lookup(&build(
-        mods.meta(),
-        mods.control(),
-        mods.alt(),
-        mods.shift(),
-        name,
-    ))
+    if let Some(cmd) = physical.and_then(physical_name).and_then(|name| {
+        lookup(&build(
+            mods.meta(),
+            mods.control(),
+            mods.alt(),
+            mods.shift(),
+            name,
+        ))
+    }) {
+        return Some(cmd);
+    }
+    symbol_fallback(key, mods)
+}
+
+/// A shortcut named by its symbol, on a layout that types the symbol with
+/// another modifier than a US keyboard does. On a Norwegian Mac `/` is ⇧7,
+/// `[` is ⌥8 and `_` is ⇧-: ⌘⇧7 is ⌘/ (comment), ⌘⌥8 is ⌘[ (outdent), and
+/// ⌃⇧_ is ⌃⇧- (navigate forward). Only after the key itself and its US place
+/// found nothing, so a chord bound as it is keeps winning.
+fn symbol_fallback(key: &Key, mods: Modifiers) -> Option<String> {
+    let Key::Character(s) = key else {
+        return None;
+    };
+    let mut chars = s.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    if c.is_alphanumeric() || c.is_whitespace() {
+        return None;
+    }
+    let (cmd, ctrl, alt, shift) = (mods.meta(), mods.control(), mods.alt(), mods.shift());
+    // ⌥ alone is how such a symbol is typed, never a shortcut.
+    if !(cmd || ctrl) {
+        return None;
+    }
+    let try_ = |alt: bool, shift: bool, key: char| {
+        let name = if key == '+' { '=' } else { key };
+        lookup(&build(cmd, ctrl, alt, shift, &name.to_string()))
+    };
+    // The symbol as the key's own (⇧ or, on macOS, ⌥ only made it).
+    let macos_alt = cfg!(target_os = "macos") && alt;
+    if shift {
+        if let Some(cmd) = try_(alt, false, c) {
+            return Some(cmd);
+        }
+    }
+    if macos_alt {
+        if let Some(cmd) = try_(false, shift, c).or_else(|| try_(false, false, c)) {
+            return Some(cmd);
+        }
+    }
+    // A US shifted symbol, named by its key there: `_` is ⇧-.
+    let base = match c {
+        '_' => '-',
+        '?' => '/',
+        '{' => '[',
+        '}' => ']',
+        '|' => '\\',
+        ':' => ';',
+        '"' => '\'',
+        '<' => ',',
+        '>' => '.',
+        '~' => '`',
+        _ => return None,
+    };
+    try_(alt && !macos_alt, true, base)
 }
 
 /// What a physical key types with no modifiers on a US layout, for the keys a
@@ -317,6 +375,35 @@ mod tests {
             m |= Modifiers::SHIFT;
         }
         m
+    }
+
+    #[test]
+    fn a_symbol_typed_another_way_finds_its_shortcut() {
+        // ⌘/ on a Norwegian Mac is ⌘⇧7: logical `/`, physical 7.
+        let got = command_for(
+            &Key::Character("/".into()),
+            Some(&PhysicalKey::Code(KeyCode::Digit7)),
+            chord(true, false, true),
+        );
+        assert_eq!(got.as_deref(), Some("comment"));
+        // ⌃⇧- is ⌃_ there.
+        let mut m = Modifiers::CONTROL;
+        m |= Modifiers::SHIFT;
+        let got = command_for(
+            &Key::Character("_".into()),
+            Some(&PhysicalKey::Code(KeyCode::Slash)),
+            m,
+        );
+        assert_eq!(got.as_deref(), Some("nav-forward"));
+        // ⌘[ is ⌘⌥8.
+        if cfg!(target_os = "macos") {
+            let got = command_for(
+                &Key::Character("[".into()),
+                Some(&PhysicalKey::Code(KeyCode::Digit8)),
+                chord(true, true, false),
+            );
+            assert_eq!(got.as_deref(), Some("outdent"));
+        }
     }
 
     #[test]

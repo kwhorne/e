@@ -667,26 +667,28 @@ impl TextInput {
             }
             TextCommand::Copy => {
                 if let Some(selection) = &self.selection {
+                    // The selection is in bytes, like the cursor: counted
+                    // as characters, `æøå` copied the wrong text.
                     let selection_txt = self
                         .buffer
                         .get_untracked()
-                        .chars()
-                        .skip(selection.start)
-                        .take(selection.end - selection.start)
-                        .collect();
+                        .get(selection.clone())
+                        .unwrap_or_default()
+                        .to_string();
                     let _ = Clipboard::set_contents(selection_txt);
                 }
                 true
             }
             TextCommand::Cut => {
                 if let Some(selection) = &self.selection {
+                    // The selection is in bytes, like the cursor: counted
+                    // as characters, `æøå` copied the wrong text.
                     let selection_txt = self
                         .buffer
                         .get_untracked()
-                        .chars()
-                        .skip(selection.start)
-                        .take(selection.end - selection.start)
-                        .collect();
+                        .get(selection.clone())
+                        .unwrap_or_default()
+                        .to_string();
                     let _ = Clipboard::set_contents(selection_txt);
 
                     self.buffer
@@ -712,8 +714,7 @@ impl TextInput {
                         replace_range(buf, selection.clone(), Some(&clipboard_content))
                     });
 
-                    self.cursor_glyph_idx +=
-                        clipboard_content.len() - selection.len().min(clipboard_content.len());
+                    self.cursor_glyph_idx = selection.start + clipboard_content.len();
                     self.selection = None;
                 } else {
                     self.buffer

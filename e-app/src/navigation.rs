@@ -425,6 +425,18 @@ impl AppState {
         self.goto_location(uri_to_path(uri), line, col);
     }
 
+    /// Open `path` at `line` and `col` counted from 1, the way people, `file:12`
+    /// links and diff hunks count them (`jump_to` takes the editor's 0-based
+    /// ones). Its URI is built properly, so a `#`, `?` or `%` in the path
+    /// doesn't cut it short.
+    pub fn jump_to_line(&self, path: &std::path::Path, line: usize, col: usize) {
+        self.jump_to(
+            &e_lsp::path_to_uri(path),
+            line.saturating_sub(1),
+            col.saturating_sub(1),
+        );
+    }
+
     /// Open a file and place the caret at `(line, col)` without touching the
     /// navigation history (used by back/forward themselves).
     pub(crate) fn goto_location(&self, path: PathBuf, line: usize, col: usize) {

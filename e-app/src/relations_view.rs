@@ -107,7 +107,7 @@ pub fn relation_graph_panel(state: AppState) -> impl IntoView {
                         .hover(|s| s.color(theme::fg()))
                 })
                 .on_click_stop(move |_| {
-                    state.jump_to(&format!("file://{}", file.display()), 0, 0);
+                    state.jump_to(&e_lsp::path_to_uri(&file), 0, 0);
                 }),
                 label({
                     let t = node.table.clone();
@@ -155,10 +155,10 @@ pub fn relation_graph_panel(state: AppState) -> impl IntoView {
                         .on_click_stop(move |_| {
                             // Jump to the related model if known, else the method.
                             if let Some(tf) = &tfile {
-                                state.jump_to(&format!("file://{}", tf.display()), 0, 0);
+                                state.jump_to(&e_lsp::path_to_uri(tf), 0, 0);
                             } else {
                                 state.jump_to(
-                                    &format!("file://{}", mfile.display()),
+                                    &e_lsp::path_to_uri(&mfile),
                                     line.saturating_sub(1),
                                     0,
                                 );

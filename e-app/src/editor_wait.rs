@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use floem::reactive::SignalWith;
+use floem::reactive::{SignalGet, SignalWith};
 use serde_json::{json, Value};
 
 use crate::state::AppState;
@@ -47,7 +47,22 @@ fn is_open(state: AppState, path: &Path) -> bool {
 
 fn absolute(path: &str) -> PathBuf {
     let p = PathBuf::from(path);
-    p.canonicalize().unwrap_or(p)
+    if let Ok(c) = p.canonicalize() {
+        return c;
+    }
+    // Not there yet: its folder canonical, so the tab it gets is found again.
+    match (
+        p.parent().and_then(|d| d.canonicalize().ok()),
+        p.file_name(),
+    ) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => p,
+    }
+}
+
+/// A file, or one that can be made: no folder, and its own folder exists.
+pub(crate) fn editable(path: &std::path::Path) -> bool {
+    path.is_file() || (!path.exists() && path.parent().is_some_and(|d| d.is_dir()))
 }
 
 impl AppState {
@@ -56,10 +71,23 @@ impl AppState {
     /// looking.
     pub(crate) fn socket_edit(&self, path: &str, line: usize) -> Value {
         let abs = absolute(path);
-        if !abs.is_file() {
+        // A file to be written (`e --wait notes.md`) is fine: its folder must
+        // be there, as for any editor.
+        if !editable(&abs) {
             return json!({"ok": false, "error": format!("{} is not a file", abs.display())});
         }
-        self.jump_to(&format!("file://{}", abs.display()), line.max(1), 1);
+        // Open from before (`.git/COMMIT_EDITMSG` from the last commit): what
+        // is on disk now is what to edit — unless it has edits of its own.
+        if let Some(buf) = self.editor.buffers.with_untracked(|bs| {
+            bs.iter()
+                .find(|b| b.file.path.as_deref() == Some(abs.as_path()))
+                .cloned()
+        }) {
+            if !buf.dirty.get_untracked() {
+                self.reload_buffer(&buf);
+            }
+        }
+        self.jump_to_line(&abs, line, 1);
         if !is_open(*self, &abs) {
             // Refused (a binary file, one too large): said in the window.
             return json!({"ok": false, "error": format!("e didn't open {}", abs.display())});
@@ -95,6 +123,14 @@ fn poll(state: AppState, path: PathBuf, until: Instant, reply: Sender<Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_to_write_is_editable_where_its_folder_is() {
+        let dir = std::env::temp_dir();
+        assert!(editable(&dir.join("e-wait-not-there-yet.md")));
+        assert!(!editable(&dir.join("no-such-folder-e/x.md")));
+        assert!(!editable(&dir));
+    }
 
     #[test]
     fn the_terminal_is_told_nothing_when_it_is_off() {

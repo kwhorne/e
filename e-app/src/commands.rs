@@ -194,7 +194,7 @@ fn close_focused(state: AppState) {
     } else if state.db.result_open.get() {
         state.close_db_result();
     } else if state.agent.focused.get() {
-        state.agent.open.set(false);
+        state.close_agent();
     } else if state.term.focused.get() {
         if let Some(id) = state.focused_term_id() {
             state.close_terminal(id);

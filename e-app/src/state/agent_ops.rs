@@ -17,7 +17,7 @@ impl AppState {
     pub fn toggle_agent(&self) {
         let open = self.agent.open.get_untracked();
         if open {
-            self.agent.open.set(false);
+            self.close_agent();
         } else {
             self.agent.open.set(true);
             if self.use_native_agent() {
@@ -40,8 +40,20 @@ impl AppState {
         self.agent.focus_pulse.update(|x| *x += 1);
         let st = *self;
         floem::action::exec_after(std::time::Duration::from_millis(30), move |_| {
-            st.agent.focus_pulse.update(|x| *x += 1);
+            // Not from a palette or dialog opened in the meantime, nor for a
+            // panel closed since.
+            if st.agent.open.get_untracked() && !st.any_overlay_open() {
+                st.agent.focus_pulse.update(|x| *x += 1);
+            }
         });
+    }
+
+    /// Close the agent panel, and give the keyboard back to the editor.
+    pub fn close_agent(&self) {
+        self.agent.open.set(false);
+        if let Some(id) = self.focused_active_id() {
+            self.focus_buffer(id);
+        }
     }
 
     /// Has the agent in the panel's terminal exited (it quit, or never got

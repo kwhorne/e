@@ -130,7 +130,7 @@ impl AppState {
     }
 
     pub fn open_semantic_hit(&self, hit: &crate::semantic::SemHit) {
-        let uri = format!("file://{}", hit.path.display());
+        let uri = e_lsp::path_to_uri(&hit.path);
         self.jump_to(&uri, hit.line.saturating_sub(1), 0);
         self.sem.open.set(false);
     }

@@ -2005,6 +2005,7 @@ impl AppState {
                 active2: RwSignal::new(None),
                 split: RwSignal::new(false),
                 focused: RwSignal::new(0),
+                focus_pulse: RwSignal::new(0),
                 last_edit: RwSignal::new(0),
                 md_preview: RwSignal::new(false),
                 diff_open: RwSignal::new(false),
@@ -2316,6 +2317,16 @@ pub(crate) fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
+/// Whether `text[s..e]` stands as a whole word: no identifier character on
+/// either side. By character, so `blåfoo` doesn't hold the word `foo`.
+fn at_word_edges(text: &str, s: usize, e: usize) -> bool {
+    text[..s]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_word_char(c))
+        && text[e..].chars().next().is_none_or(|c| !is_word_char(c))
+}
+
 /// Byte ranges of trailing whitespace per line, plus whether a final newline
 /// is missing. Used by trim-on-save.
 /// `edits` — `(start, end, new text)`, offsets into the document as it is now
@@ -2436,8 +2447,11 @@ fn trailing_trim_edits(text: &str) -> (Vec<(usize, usize)>, bool) {
     let mut edits = Vec::new();
     let mut off = 0;
     for line in text.split_inclusive('\n') {
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        let trimmed = content.trim_end_matches([' ', '\t', '\r']);
+        // A line's `\r\n` is its ending, not trailing whitespace: trimming
+        // the `\r` turned a CRLF file into LF on every save.
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let content = body.strip_suffix('\r').unwrap_or(body);
+        let trimmed = content.trim_end_matches([' ', '\t']);
         if trimmed.len() < content.len() {
             edits.push((off + trimmed.len(), off + content.len()));
         }
@@ -2506,14 +2520,11 @@ fn whole_word_occurrences(text: &str, word: &str) -> Vec<(usize, usize)> {
     }
     let mut i = 0;
     while i + w.len() <= hay.len() {
-        if &hay[i..i + w.len()] == w {
-            let before = i == 0 || !is_word_byte(hay[i - 1]);
-            let after = i + w.len() >= hay.len() || !is_word_byte(hay[i + w.len()]);
-            if before && after {
-                out.push((i, i + w.len()));
-                i += w.len();
-                continue;
-            }
+        // A match of whole UTF-8 starts on a character, so slicing there is safe.
+        if &hay[i..i + w.len()] == w && at_word_edges(text, i, i + w.len()) {
+            out.push((i, i + w.len()));
+            i += w.len();
+            continue;
         }
         i += 1;
     }
@@ -2551,31 +2562,29 @@ fn find_all_opts(
         };
     }
 
-    let (h, n) = (text.as_bytes(), query.as_bytes());
-    if n.len() > h.len() {
+    // Plain text, matched as such; ignoring case the Unicode way, so `ø`
+    // finds `Ø` (an ASCII-only fold missed every letter outside a–z).
+    let pat = if case {
+        regex::escape(query)
+    } else {
+        format!("(?i){}", regex::escape(query))
+    };
+    let Ok(re) = regex::Regex::new(&pat) else {
         return Vec::new();
-    }
+    };
     let mut out = Vec::new();
-    let mut i = 0;
-    while i + n.len() <= h.len() {
-        let hit = (0..n.len()).all(|k| {
-            if case {
-                h[i + k] == n[k]
-            } else {
-                h[i + k].eq_ignore_ascii_case(&n[k])
-            }
-        });
-        if hit {
-            let (s, e) = (i, i + n.len());
-            let boundary_ok = !word
-                || ((s == 0 || !is_word_byte(h[s - 1])) && (e == h.len() || !is_word_byte(h[e])));
-            if boundary_ok {
-                out.push((s, e));
-                i = e;
-                continue;
-            }
+    let mut from = 0;
+    while let Some(m) = re.find_at(text, from) {
+        if m.end() == m.start() {
+            break;
         }
-        i += 1;
+        if !word || at_word_edges(text, m.start(), m.end()) {
+            out.push((m.start(), m.end()));
+            from = m.end();
+        } else {
+            // Not a whole word here; one may start inside it.
+            from = m.start() + text[m.start()..].chars().next().map_or(1, char::len_utf8);
+        }
     }
     out
 }
@@ -2811,6 +2820,13 @@ mod trim_tests {
         let (edits, nl) = trailing_trim_edits("a  \nb\t\nc");
         assert_eq!(edits, vec![(1, 3), (5, 6)]);
         assert!(nl);
+    }
+
+    #[test]
+    fn a_crlf_line_keeps_its_ending() {
+        let (edits, nl) = trailing_trim_edits("a  \r\nb\r\n");
+        assert_eq!(edits, vec![(1, 3)]);
+        assert!(!nl);
     }
 
     #[test]
@@ -3174,4 +3190,33 @@ pub struct Chrome {
     /// A pending "are you sure?" question (see [`crate::dialogs::Confirm`]).
     pub confirm: floem::reactive::RwSignal<Option<crate::dialogs::Confirm>>,
     pub settings_open: floem::reactive::RwSignal<bool>,
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::{find_all_opts, whole_word_occurrences};
+
+    #[test]
+    fn ignoring_case_folds_every_letter() {
+        assert_eq!(
+            find_all_opts("Ærlig ØL", "øl", false, false, false),
+            vec![(7, 10)]
+        );
+        assert!(find_all_opts("Ærlig ØL", "øl", true, false, false).is_empty());
+        assert_eq!(
+            find_all_opts("a.b a*b", "a*b", true, false, false),
+            vec![(4, 7)]
+        );
+    }
+
+    #[test]
+    fn a_whole_word_has_no_letter_beside_it_in_any_script() {
+        assert!(find_all_opts("blåfoo", "foo", true, true, false).is_empty());
+        assert_eq!(
+            find_all_opts("blå foo", "foo", true, true, false),
+            vec![(5, 8)]
+        );
+        assert!(whole_word_occurrences("blåfoo", "foo").is_empty());
+        assert_eq!(whole_word_occurrences("$x x", "x"), vec![(3, 4)]);
+    }
 }

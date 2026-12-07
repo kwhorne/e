@@ -118,7 +118,8 @@ from the command palette (`⌘⇧P`). See [Laravel](laravel.md) and
 | `F11`    | Step into |
 | `⇧F11`   | Step out |
 
-`⌥`-click in the editor also toggles a breakpoint on that line. The Debug panel
+A click left of a line number toggles a breakpoint on that line (`⌥`-click adds
+a cursor). The Debug panel
 and `Debug: Stop` are available from the command palette (`⌘⇧P`). See
 [Debugging](debugging.md).
 

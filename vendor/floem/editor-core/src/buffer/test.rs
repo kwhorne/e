@@ -16,6 +16,24 @@ mod editing {
         buffer.do_undo();
         assert!(buffer.is_pristine());
     }
+
+    #[test]
+    fn typing_after_another_edit_undoes_back_to_the_depth_after_it() {
+        let mut buffer = Buffer::new("");
+        buffer.init_content(Rope::from("one"));
+        assert_eq!(buffer.undo_depth(), 1);
+        buffer.edit(&[(Selection::region(0, 3), "two")], EditType::Other);
+        let after = buffer.undo_depth();
+        assert_eq!(after, 2);
+        buffer.edit(&[(Selection::caret(3), " t")], EditType::InsertChars);
+        buffer.edit(&[(Selection::caret(5), "h")], EditType::InsertChars);
+        assert_eq!(buffer.undo_depth(), after + 1);
+        buffer.do_undo();
+        assert_eq!(buffer.undo_depth(), after);
+        assert_eq!(buffer.text().to_string(), "two");
+        buffer.do_redo();
+        assert_eq!(buffer.undo_depth(), after + 1);
+    }
 }
 
 mod motion {

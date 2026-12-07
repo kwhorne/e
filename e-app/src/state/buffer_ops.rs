@@ -140,7 +140,10 @@ impl AppState {
         let undo = Rc::new(RefCell::new(e_core::undotree::UndoTree::new(&initial)));
         let undo_nav = Rc::new(std::cell::Cell::new(false));
         let in_tree = Rc::new(std::cell::Cell::new(false));
-        let opened_at = undo.borrow().current_id();
+        let tree_floor = Rc::new(std::cell::Cell::new((
+            undo.borrow().current_id(),
+            doc.undo_depth(),
+        )));
         let editors = crate::per_pane::PerPane::new(id, self.panes(), None);
 
         {
@@ -217,7 +220,7 @@ impl AppState {
             caught: Rc::new(RefCell::new(Vec::new())),
             undo,
             undo_nav,
-            opened_at,
+            tree_floor,
             in_tree,
             tab_width: self.settings.get_untracked().tab_width,
             editorconfig: e_core::editorconfig::EditorConfig::default(),
@@ -731,7 +734,10 @@ impl AppState {
         };
         let undo_nav = Rc::new(std::cell::Cell::new(false));
         let in_tree = Rc::new(std::cell::Cell::new(false));
-        let opened_at = undo.borrow().current_id();
+        let tree_floor = Rc::new(std::cell::Cell::new((
+            undo.borrow().current_id(),
+            doc.undo_depth(),
+        )));
 
         // Hand the document to the language server, if we have one.
         if let (Some(lang_id), Some(uri)) = (self.lsp_language_id(language), uri.as_ref()) {
@@ -946,7 +952,7 @@ impl AppState {
             caught: Rc::new(RefCell::new(Vec::new())),
             undo,
             undo_nav,
-            opened_at,
+            tree_floor,
             in_tree,
             tab_width: ec_tab,
             editorconfig: ec,

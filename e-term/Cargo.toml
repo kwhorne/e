@@ -8,4 +8,7 @@ rust-version = { workspace = true }
 [dependencies]
 anyhow       = { workspace = true }
 portable-pty = "0.9"
-vte          = "0.15"
+vt100        = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+libc         = "0.2"

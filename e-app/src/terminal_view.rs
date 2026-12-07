@@ -41,7 +41,7 @@ fn terminal_tabs(state: AppState) -> impl IntoView {
                 label(move || {
                     let n = name.get();
                     if n.is_empty() {
-                        format!("zsh {}", i + 1)
+                        format!("{} {}", crate::terminal_state::shell_name(), i + 1)
                     } else {
                         n
                     }
@@ -142,35 +142,148 @@ pub(crate) fn is_paste(ke: &floem::keyboard::KeyEvent) -> bool {
             && matches!(ke.key.logical_key, Key::Named(NamedKey::Insert)))
 }
 
-pub(crate) fn key_to_bytes(ke: &floem::keyboard::KeyEvent) -> Option<Vec<u8>> {
+/// Translate a key event into the bytes to send to the PTY, as xterm does.
+/// `app_cursor`: the program asked for application cursor keys (`vim`,
+/// `less`), so the arrows go as `ESC O x`.
+pub(crate) fn key_to_bytes(ke: &floem::keyboard::KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
     let mods = ke.modifiers;
     // A ⌘ chord is the app's, never a letter for the shell: ⌘V that isn't
     // a shortcut typed a `v`, ⌘C a `c`.
     if mods.meta() {
         return None;
     }
+    // xterm's modifier parameter: 1 + shift + 2·alt + 4·ctrl.
+    let m = 1 + mods.shift() as u8 + 2 * mods.alt() as u8 + 4 * mods.control() as u8;
+    // `ESC [ 1 ; m x` with modifiers, else `ESC [ x` (or `ESC O x` in
+    // application mode).
+    let cursor = |x: char| -> Vec<u8> {
+        if m > 1 {
+            format!("\x1b[1;{m}{x}").into_bytes()
+        } else if app_cursor {
+            format!("\x1bO{x}").into_bytes()
+        } else {
+            format!("\x1b[{x}").into_bytes()
+        }
+    };
+    // `ESC [ n ~`, with `; m` when modified.
+    let tilde = |n: u8| -> Vec<u8> {
+        if m > 1 {
+            format!("\x1b[{n};{m}~").into_bytes()
+        } else {
+            format!("\x1b[{n}~").into_bytes()
+        }
+    };
     match &ke.key.logical_key {
         Key::Character(s) => {
             if mods.control() {
-                // Ctrl+<letter> -> control byte.
                 let c = s.chars().next()?;
-                if c.is_ascii_alphabetic() {
-                    return Some(vec![(c.to_ascii_lowercase() as u8) & 0x1f]);
+                // Ctrl+<letter> and the punctuation that has a control code.
+                let code = match c.to_ascii_lowercase() {
+                    l @ 'a'..='z' => Some(l as u8 & 0x1f),
+                    '@' | ' ' | '2' => Some(0),
+                    '[' | '3' => Some(0x1b),
+                    '\\' | '4' => Some(0x1c),
+                    ']' | '5' => Some(0x1d),
+                    '^' | '6' => Some(0x1e),
+                    '_' | '/' | '-' | '7' => Some(0x1f),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    return Some(vec![code]);
                 }
+            }
+            // ⌥ types characters on a Mac (`@`, `[`, `|` on a Norwegian
+            // keyboard), so the character goes as typed; elsewhere Alt is
+            // Meta, sent as ESC before the key.
+            if mods.alt() && !cfg!(target_os = "macos") {
+                let mut out = vec![0x1b];
+                out.extend_from_slice(s.as_bytes());
+                return Some(out);
             }
             Some(s.as_bytes().to_vec())
         }
-        Key::Named(NamedKey::Enter) => Some(b"\r".to_vec()),
-        Key::Named(NamedKey::Backspace) => Some(vec![0x7f]),
-        Key::Named(NamedKey::Tab) => Some(b"\t".to_vec()),
-        Key::Named(NamedKey::Escape) => Some(vec![0x1b]),
-        Key::Named(NamedKey::Space) => Some(b" ".to_vec()),
-        Key::Named(NamedKey::ArrowUp) => Some(b"\x1b[A".to_vec()),
-        Key::Named(NamedKey::ArrowDown) => Some(b"\x1b[B".to_vec()),
-        Key::Named(NamedKey::ArrowRight) => Some(b"\x1b[C".to_vec()),
-        Key::Named(NamedKey::ArrowLeft) => Some(b"\x1b[D".to_vec()),
+        Key::Named(named) => Some(match named {
+            NamedKey::Enter => b"\r".to_vec(),
+            NamedKey::Backspace if mods.alt() => b"\x1b\x7f".to_vec(),
+            NamedKey::Backspace if mods.control() => vec![0x08],
+            NamedKey::Backspace => vec![0x7f],
+            NamedKey::Tab if mods.shift() => b"\x1b[Z".to_vec(),
+            NamedKey::Tab => b"\t".to_vec(),
+            NamedKey::Escape => vec![0x1b],
+            NamedKey::Space if mods.control() => vec![0],
+            NamedKey::Space => b" ".to_vec(),
+            // ⌥← / ⌥→: a word back / forward, as the shells bind it (and
+            // as a Mac terminal sends it).
+            NamedKey::ArrowLeft if mods.alt() && !mods.control() && !mods.shift() => {
+                b"\x1bb".to_vec()
+            }
+            NamedKey::ArrowRight if mods.alt() && !mods.control() && !mods.shift() => {
+                b"\x1bf".to_vec()
+            }
+            NamedKey::ArrowUp => cursor('A'),
+            NamedKey::ArrowDown => cursor('B'),
+            NamedKey::ArrowRight => cursor('C'),
+            NamedKey::ArrowLeft => cursor('D'),
+            // Home and End go as `ESC O H` / `ESC O F` in either mode: that
+            // is what the terminfo entry of the TERM we set says, and the
+            // only form macOS' stock /etc/zshrc binds — `ESC [ H` left the
+            // caret where it was at a zsh prompt. readline and fish take
+            // both.
+            NamedKey::Home if m == 1 => b"\x1bOH".to_vec(),
+            NamedKey::End if m == 1 => b"\x1bOF".to_vec(),
+            NamedKey::Home => cursor('H'),
+            NamedKey::End => cursor('F'),
+            NamedKey::Insert => tilde(2),
+            NamedKey::Delete => tilde(3),
+            NamedKey::PageUp => tilde(5),
+            NamedKey::PageDown => tilde(6),
+            NamedKey::F1 | NamedKey::F2 | NamedKey::F3 | NamedKey::F4 => {
+                let x = match named {
+                    NamedKey::F1 => 'P',
+                    NamedKey::F2 => 'Q',
+                    NamedKey::F3 => 'R',
+                    _ => 'S',
+                };
+                if m > 1 {
+                    format!("\x1b[1;{m}{x}").into_bytes()
+                } else {
+                    format!("\x1bO{x}").into_bytes()
+                }
+            }
+            NamedKey::F5 => tilde(15),
+            NamedKey::F6 => tilde(17),
+            NamedKey::F7 => tilde(18),
+            NamedKey::F8 => tilde(19),
+            NamedKey::F9 => tilde(20),
+            NamedKey::F10 => tilde(21),
+            NamedKey::F11 => tilde(23),
+            NamedKey::F12 => tilde(24),
+            _ => return None,
+        }),
         _ => None,
     }
+}
+
+/// F1–F12: the editor's own (hover, rename, debugging) at a shell prompt,
+/// the program's while a full-screen one (`htop`, `mc`, `vim`) is up.
+pub(crate) fn is_function_key(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::F1
+                | NamedKey::F2
+                | NamedKey::F3
+                | NamedKey::F4
+                | NamedKey::F5
+                | NamedKey::F6
+                | NamedKey::F7
+                | NamedKey::F8
+                | NamedKey::F9
+                | NamedKey::F10
+                | NamedKey::F11
+                | NamedKey::F12
+        )
+    )
 }
 
 /// Render one terminal pane: a scrollable coloured screen + cursor + input.
@@ -180,6 +293,11 @@ fn term_pane(state: AppState, pane_idx: u8) -> impl IntoView {
     } else {
         state.term.active
     };
+    // A session switched into this pane takes the pane's size.
+    floem::reactive::create_effect(move |_| {
+        let id = id_sig.get();
+        state.fit_term_to_pane(pane_idx, id);
+    });
 
     let content = rich_text(move || {
         state.term.tick.get();
@@ -281,15 +399,16 @@ fn term_pane(state: AppState, pane_idx: u8) -> impl IntoView {
             let (cw, lh) = char_size();
             let cols = (((rect.width() - 16.0) / cw).floor() as i64).max(20) as usize;
             let rows = (((rect.height() - 16.0) / lh).floor() as i64).max(5) as usize;
-            state.resize_terminal(rows, cols);
+            state.resize_term_pane(pane_idx, rows, cols);
         })
         .on_event_stop(EventListener::PointerWheel, move |e| {
             if let Event::PointerWheel(pe) = e {
                 let dy = pe.delta.y;
                 if dy != 0.0 {
                     let lines = ((dy.abs() / 24.0).ceil() as usize).max(1);
-                    // Wheel up (negative dy) scrolls into the scrollback history.
-                    state.term_scroll(id_sig.get_untracked(), dy < 0.0, lines);
+                    // Wheel up (negative dy) scrolls into the scrollback
+                    // history — or, in a full-screen program, is its arrows.
+                    state.term_wheel(id_sig.get_untracked(), dy < 0.0, lines);
                 }
             }
         })
@@ -327,7 +446,9 @@ fn term_pane(state: AppState, pane_idx: u8) -> impl IntoView {
                     }
                     return EventPropagation::Stop;
                 }
-                if ke.modifiers.meta()
+                let id = id_sig.get_untracked();
+                let full_screen = state.term_alt_screen(id);
+                if (ke.modifiers.meta() || (is_function_key(&ke.key.logical_key) && !full_screen))
                     && handle_shortcut(
                         state,
                         &ke.key.logical_key,
@@ -337,8 +458,8 @@ fn term_pane(state: AppState, pane_idx: u8) -> impl IntoView {
                 {
                     return EventPropagation::Stop;
                 }
-                if let Some(bytes) = key_to_bytes(ke) {
-                    if let Some(id) = id_sig.get_untracked() {
+                if let Some(bytes) = key_to_bytes(ke, state.term_app_cursor(id)) {
+                    if let Some(id) = id {
                         // Typing snaps the view back to the live bottom.
                         state.term_scroll_bottom(Some(id));
                         state.term_input_to(id, &bytes);

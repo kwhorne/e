@@ -201,7 +201,14 @@ fn agent_body(state: AppState) -> impl IntoView {
                     state.agent_paste();
                     return EventPropagation::Stop;
                 }
-                if ke.modifiers.meta()
+                // F1–F12 are the editor's unless a full-screen program is up.
+                let full_screen = state
+                    .agent
+                    .term
+                    .get_untracked()
+                    .is_some_and(|t| t.borrow().alternate_screen());
+                let f_key = crate::terminal_view::is_function_key(&ke.key.logical_key);
+                if (ke.modifiers.meta() || (f_key && !full_screen))
                     && handle_shortcut(
                         state,
                         &ke.key.logical_key,
@@ -218,7 +225,12 @@ fn agent_body(state: AppState) -> impl IntoView {
                     }
                     return EventPropagation::Stop;
                 }
-                if let Some(bytes) = key_to_bytes(ke) {
+                let app_cursor = state
+                    .agent
+                    .term
+                    .get_untracked()
+                    .is_some_and(|t| t.borrow().application_cursor());
+                if let Some(bytes) = key_to_bytes(ke, app_cursor) {
                     state.agent_input(&bytes);
                     return EventPropagation::Stop;
                 }

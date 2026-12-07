@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Completion opens on `.` and `->`.** Completion looked at the character
+  before the one just typed (the caret moves past it only after the edit is
+  handled), so `.` and `->` never opened the popup by themselves, `.` left the
+  previous word's list standing, and the server was asked one character
+  behind. It now asks where the caret is.
+- **Completion opens on the server's own trigger characters** — `.` for Rust,
+  TypeScript, Python and Go, `<` in HTML, `$`, `\` and `/` for PHP — and tells
+  the server which one was typed.
+- **The popup narrows as you type.** Servers that send their whole list once
+  (rust-analyzer) and leave the narrowing to the editor kept showing all of
+  it; the list is now matched fuzzily against what's typed, in the server's
+  own order. Snippets aren't offered after `.` or `->`, where only members fit.
+- **A completion whose edit reaches past the caret** replaces up to where the
+  server said, instead of leaving the rest of the word behind it.
+- **Code actions a server fills in only when picked** (`codeAction/resolve`)
+  are resolved and applied; before, they did nothing. An action with both an
+  edit and a command now runs both, and one with nothing to do says so.
+- **Workspace edits that create, rename or delete files** (a Rust module
+  moved by rename, a file a quick fix adds) do that, in the order the server
+  gave; a deleted file goes to the Trash. `documentChanges` wins over
+  `changes` when a server sends both, and files that aren't open are written
+  atomically.
+- **Language servers hear about files changed on disk**
+  (`workspace/didChangeWatchedFiles`): a class created by `artisan make:`, an
+  agent or a `git checkout` is known to Intelephense straight away, not after
+  a restart.
+
+### Added
+
+- **Snippets with placeholders.** `${1:name}`, `${1|a,b|}` and `$0` work in
+  the built-in snippets, your own, and the servers' completions (a function's
+  arguments): the first placeholder is selected, `Tab` goes to the next and
+  `⇧Tab` back. Before, the raw `${1:foo}` text was inserted.
+
 ## [0.31.3] - 2026-12-07
 
 ### Fixed

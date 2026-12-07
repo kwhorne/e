@@ -338,6 +338,18 @@ fn pane(state: AppState, pane_idx: u8) -> impl IntoView {
                             {
                                 return CommandExecuted::Yes;
                             }
+                            // In a snippet, Tab and ⇧Tab move between its
+                            // stops, even with suggestions up for what was
+                            // typed into one (Enter takes a suggestion) —
+                            // until the caret leaves the snippet.
+                            floem::keyboard::Key::Named(floem::keyboard::NamedKey::Tab)
+                                if state.snippet_jump(if mods.shift() { -1 } else { 1 }) =>
+                            {
+                                return CommandExecuted::Yes;
+                            }
+                            floem::keyboard::Key::Named(floem::keyboard::NamedKey::Escape) => {
+                                state.end_snippet();
+                            }
                             floem::keyboard::Key::Named(floem::keyboard::NamedKey::Tab)
                                 if state.accept_ghost() =>
                             {

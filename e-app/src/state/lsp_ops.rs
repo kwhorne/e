@@ -212,8 +212,8 @@ impl AppState {
             ServerEvent::Diagnostics(p) => {
                 self.publish_diagnostics(server_id, p.uri.as_str(), p.diagnostics);
             }
-            ServerEvent::ApplyEdit { label, edits } => {
-                let n = self.apply_workspace_edits(&edits);
+            ServerEvent::ApplyEdit { label, edit } => {
+                let n = self.apply_workspace_edit(&edit);
                 let what = label.unwrap_or_else(|| "edit".to_string());
                 eprintln!("e: {server_id}: applied {what} to {n} file(s)");
                 if n > 0 {
@@ -527,60 +527,195 @@ impl AppState {
         Some((parts.join(" · "), all_ok))
     }
 
-    /// Apply per-URI edits: open buffers through the document (undoable, and the
-    /// editor stays in sync), everything else straight to disk. Returns the
-    /// number of files changed.
-    pub fn apply_workspace_edits(&self, edits: &[(String, Vec<TextEdit>)]) -> usize {
-        let buffers = self.editor.buffers.get_untracked();
+    /// Apply a workspace edit in the order the server gave it: files created,
+    /// renamed and deleted between the text edits. Open buffers are edited
+    /// through the document (undoable, and the editor stays in sync), the rest
+    /// on disk, atomically. Returns the number of files changed.
+    pub fn apply_workspace_edit(&self, edit: &e_lsp::WorkspaceEdit) -> usize {
         let mut changed = 0usize;
-        for (uri, list) in edits {
-            if list.is_empty() {
-                continue;
+        let mut failed: Vec<String> = Vec::new();
+        let mut ops = edit.file_ops.iter().peekable();
+        for (i, (uri, list)) in edit.edits.iter().enumerate() {
+            while let Some((_, op)) = ops.next_if(|(at, _)| *at <= i) {
+                match self.apply_file_op(op) {
+                    Ok(true) => changed += 1,
+                    Ok(false) => {}
+                    Err(e) => failed.push(e),
+                }
             }
-            let open = buffers
-                .iter()
-                .find(|b| b.uri.as_deref() == Some(uri.as_str()));
-            match open {
-                Some(buf) => {
-                    if Self::apply_edits_to_buffer(buf, list) {
-                        changed += 1;
-                    }
-                }
-                None => {
-                    let path = uri_to_path(uri);
-                    let text = match std::fs::read_to_string(&path) {
-                        Ok(t) => t,
-                        // A file the edit brings into being (a missing view, a
-                        // new lang file): start from nothing.
-                        Err(_) if !path.exists() => {
-                            if let Some(dir) = path.parent() {
-                                let _ = std::fs::create_dir_all(dir);
-                            }
-                            String::new()
-                        }
-                        Err(_) => {
-                            eprintln!("e: workspace edit: could not read {}", path.display());
-                            continue;
-                        }
-                    };
-                    let updated = crate::rename_preview::apply_edits(&text, list);
-                    if updated == text {
-                        continue;
-                    }
-                    match std::fs::write(&path, updated) {
-                        Ok(()) => changed += 1,
-                        Err(e) => {
-                            eprintln!("e: workspace edit: could not write {}: {e}", path.display())
-                        }
-                    }
-                }
+            match self.apply_text_edits(uri, list) {
+                Ok(true) => changed += 1,
+                Ok(false) => {}
+                Err(e) => failed.push(e),
+            }
+        }
+        for (_, op) in ops {
+            match self.apply_file_op(op) {
+                Ok(true) => changed += 1,
+                Ok(false) => {}
+                Err(e) => failed.push(e),
             }
         }
         if changed > 0 {
             self.fs_rev.update(|r| *r += 1);
             self.check_external_changes();
         }
+        if !failed.is_empty() {
+            for f in &failed {
+                eprintln!("e: workspace edit: {f}");
+            }
+            Self::notify(&format!("Edit only partly applied: {}", failed.join("; ")));
+        }
         changed
+    }
+
+    /// One document's edits: through its buffer when it's open, else on disk.
+    fn apply_text_edits(&self, uri: &str, list: &[TextEdit]) -> Result<bool, String> {
+        if list.is_empty() {
+            return Ok(false);
+        }
+        let open = self
+            .editor
+            .buffers
+            .with_untracked(|bs| bs.iter().find(|b| b.uri.as_deref() == Some(uri)).cloned());
+        if let Some(buf) = open {
+            return Ok(Self::apply_edits_to_buffer(&buf, list));
+        }
+        let path = uri_to_path(uri);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            // A file the edit brings into being (a missing view, a new lang
+            // file): start from nothing.
+            Err(_) if !path.exists() => String::new(),
+            Err(e) => return Err(format!("could not read {} ({e})", path.display())),
+        };
+        let updated = crate::rename_preview::apply_edits(&text, list);
+        if updated == text && path.exists() {
+            return Ok(false);
+        }
+        // Atomically, and creating the folders it needs: a crash midway leaves
+        // the old file, never half of the new one.
+        buffer::write(&path, &updated)
+            .map(|()| true)
+            .map_err(|e| format!("could not write {} ({e:#})", path.display()))
+    }
+
+    /// Create, rename or delete a file for a workspace edit. `Ok(false)` when
+    /// the operation's own options say to leave things be.
+    fn apply_file_op(&self, op: &e_lsp::FileOp) -> Result<bool, String> {
+        use e_lsp::FileOp;
+        match op {
+            FileOp::Create {
+                uri,
+                overwrite,
+                ignore_if_exists,
+            } => {
+                let path = uri_to_path(uri);
+                if path.exists() {
+                    if !overwrite {
+                        return if *ignore_if_exists {
+                            Ok(false)
+                        } else {
+                            Err(format!("{} already exists", path.display()))
+                        };
+                    }
+                    if let Some(buf) = self.open_buffer_at(&path) {
+                        let len = buf.doc.text().len();
+                        buf.doc
+                            .edit_single(Selection::region(0, len), "", EditType::Other);
+                    }
+                }
+                buffer::write(&path, "")
+                    .map(|()| true)
+                    .map_err(|e| format!("could not create {} ({e:#})", path.display()))
+            }
+            FileOp::Rename {
+                old_uri,
+                new_uri,
+                overwrite,
+                ignore_if_exists,
+            } => {
+                let (from, to) = (uri_to_path(old_uri), uri_to_path(new_uri));
+                if to.exists() && !overwrite {
+                    return if *ignore_if_exists {
+                        Ok(false)
+                    } else {
+                        Err(format!("{} already exists", to.display()))
+                    };
+                }
+                if let Some(dir) = to.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                std::fs::rename(&from, &to)
+                    .map_err(|e| format!("could not move {} ({e})", from.display()))?;
+                // Open files move with their tabs; unsaved changes go along.
+                let moved: Vec<(u64, PathBuf, Option<String>)> =
+                    self.editor.buffers.with_untracked(|bs| {
+                        bs.iter()
+                            .filter_map(|b| {
+                                let p = b.file.path.as_deref()?;
+                                let rest = p.strip_prefix(&from).ok()?;
+                                let dest = if rest.as_os_str().is_empty() {
+                                    to.clone()
+                                } else {
+                                    to.join(rest)
+                                };
+                                let unsaved =
+                                    b.dirty.get_untracked().then(|| b.doc.text().to_string());
+                                Some((b.id, dest, unsaved))
+                            })
+                            .collect()
+                    });
+                for (id, dest, unsaved) in moved {
+                    if let Some(text) = unsaved {
+                        let _ = buffer::write(&dest, &text);
+                    }
+                    self.force_close(id);
+                    self.open_path(dest);
+                }
+                Ok(true)
+            }
+            FileOp::Delete {
+                uri,
+                recursive,
+                ignore_if_not_exists,
+            } => {
+                let path = uri_to_path(uri);
+                if !path.exists() {
+                    return if *ignore_if_not_exists {
+                        Ok(false)
+                    } else {
+                        Err(format!("{} does not exist", path.display()))
+                    };
+                }
+                let non_empty_dir =
+                    path.is_dir() && std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_some());
+                if non_empty_dir && !recursive {
+                    return Err(format!("{} is not empty", path.display()));
+                }
+                // To the Trash, not gone: a server's delete is undone from there.
+                crate::platform::trash(&path)
+                    .map_err(|e| format!("could not delete {} ({e})", path.display()))?;
+                let gone: Vec<u64> = self.editor.buffers.with_untracked(|bs| {
+                    bs.iter()
+                        .filter(|b| b.file.path.as_deref().is_some_and(|p| p.starts_with(&path)))
+                        .map(|b| b.id)
+                        .collect()
+                });
+                for id in gone {
+                    self.force_close(id);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn open_buffer_at(&self, path: &Path) -> Option<Buffer> {
+        self.editor.buffers.with_untracked(|bs| {
+            bs.iter()
+                .find(|b| b.file.path.as_deref() == Some(path))
+                .cloned()
+        })
     }
 
     /// Apply edits to one open buffer, last-first so earlier offsets stay valid.
@@ -738,6 +873,7 @@ impl AppState {
                 edits: Vec::new(),
                 command: Some(serde_json::json!({ "e": "heal" })),
                 server: "e".to_string(),
+                ..Default::default()
             });
         }
         // On a line the running app threw from: the exception, or the
@@ -753,6 +889,7 @@ impl AppState {
                 edits: Vec::new(),
                 command: Some(serde_json::json!({ "e": action, "line": c.line })),
                 server: "e".to_string(),
+                ..Default::default()
             };
             match &c.job {
                 Some(job) => {
@@ -787,6 +924,7 @@ impl AppState {
                 edits: Vec::new(),
                 command: Some(serde_json::json!({ "e": action, "line": sl })),
                 server: "e".to_string(),
+                ..Default::default()
             };
             if let Some(advice) = self.eval_at(sl as usize).and_then(|e| e.advice) {
                 local.push(item(
@@ -819,6 +957,7 @@ impl AppState {
                 edits: Vec::new(),
                 command: Some(serde_json::json!({ "e": "migration.dry_run" })),
                 server: "e".to_string(),
+                ..Default::default()
             });
         }
         if let Some(lens) = lens {
@@ -836,6 +975,7 @@ impl AppState {
                 edits: Vec::new(),
                 command: Some(serde_json::json!({ "e": action, "id": lens.req_id })),
                 server: "e".to_string(),
+                ..Default::default()
             };
             local.push(item(
                 format!("Runtime: show {method} {uri}"),
@@ -911,19 +1051,70 @@ impl AppState {
         else {
             return;
         };
-        if !item.edits.is_empty() {
+        // Picked from a server that fills its actions in lazily: ask for the
+        // rest now, then carry on with the whole action.
+        if item.unresolved.is_some() {
+            let Some(client) = self.code_action_client(&item.server) else {
+                return;
+            };
+            let app = *self;
+            let title = item.title.clone();
+            self.spawn_bg(
+                move || {
+                    client
+                        .resolve_code_action(&item)
+                        .map_err(|e| format!("{e:#}"))
+                },
+                move |resolved: Result<e_lsp::CodeActionItem, String>| match resolved {
+                    Ok(item) => app.run_code_action(item),
+                    Err(e) => {
+                        eprintln!("e: code action `{title}` failed to resolve: {e}");
+                        Self::notify(&format!("Code action failed: {e}"));
+                    }
+                },
+            );
+            return;
+        }
+        self.run_code_action(item);
+    }
+
+    fn code_action_client(&self, server: &str) -> Option<Arc<LspClient>> {
+        let client = self
+            .lsp
+            .clients
+            .with_untracked(|m| m.values().find(|c| c.name() == server).cloned());
+        if client.is_none() {
+            Self::notify("That code action's language server is no longer running");
+        }
+        client
+    }
+
+    /// Apply a code action: its edits first, then its command, if it has
+    /// either (the protocol runs both when both are there).
+    fn run_code_action(&self, item: e_lsp::CodeActionItem) {
+        if item.edits.is_empty() && item.file_ops.is_empty() && item.command.is_none() {
+            Self::notify(&format!("`{}` had nothing to apply", item.title));
+            return;
+        }
+        if !item.edits.is_empty() || !item.file_ops.is_empty() {
             // A file the action creates is worth looking at afterwards.
             let created: Vec<PathBuf> = item
                 .edits
                 .iter()
                 .map(|(u, _)| uri_to_path(u))
+                .chain(item.file_ops.iter().filter_map(|(_, op)| match op {
+                    e_lsp::FileOp::Create { uri, .. } => Some(uri_to_path(uri)),
+                    _ => None,
+                }))
                 .filter(|p| !p.exists())
                 .collect();
-            self.apply_workspace_edits(&item.edits);
+            self.apply_workspace_edit(&e_lsp::WorkspaceEdit {
+                edits: item.edits.clone(),
+                file_ops: item.file_ops.clone(),
+            });
             if let Some(p) = created.into_iter().find(|p| p.exists()) {
                 self.open_path(p);
             }
-            return;
         }
         let Some(command) = item.command.clone() else {
             return;
@@ -960,12 +1151,7 @@ impl AppState {
             }
             return;
         }
-        let client = self
-            .lsp
-            .clients
-            .with_untracked(|m| m.values().find(|c| c.name() == item.server).cloned());
-        let Some(client) = client else {
-            Self::notify("That code action's language server is no longer running");
+        let Some(client) = self.code_action_client(&item.server) else {
             return;
         };
         let title = item.title.clone();

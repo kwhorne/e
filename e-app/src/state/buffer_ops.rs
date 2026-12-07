@@ -864,8 +864,14 @@ impl AppState {
                         }
                     }
                 }
-                // Trigger completion (LSP + snippets + Laravel helpers).
-                app.autocomplete_after_edit(id);
+                // Trigger completion (LSP + snippets + Laravel helpers) — once
+                // the caret has moved past what was typed: the editor that
+                // made the edit moves its own caret only after this returns,
+                // so asking now would look at the character before the one
+                // typed (`.` and `->` never opened the popup).
+                floem::action::exec_after(std::time::Duration::ZERO, move |_| {
+                    app.autocomplete_after_edit(id)
+                });
                 // Request an inline AI suggestion (debounced; no-op if disabled).
                 app.request_ghost(id);
                 // Laravel query-builder lint (unknown columns).

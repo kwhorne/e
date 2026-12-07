@@ -440,36 +440,42 @@ impl AppState {
         self.rename.busy.set(true);
         let busy = self.rename.busy;
         let out = self.rename.plan;
-        let send = create_ext_action(
-            self.cx,
-            move |edits: Option<Vec<(String, Vec<lsp_types::TextEdit>)>>| {
-                busy.set(false);
-                let Some(edits) = edits.filter(|e| !e.is_empty()) else {
-                    // The server had nothing for us; fall back rather than
-                    // leaving the user with a rename that silently did nothing.
-                    app.rename_textually(&word, &new_name);
-                    return;
-                };
-                let plan = crate::rename_preview::plan(&word, &new_name, &edits, |p| {
-                    // Prefer the open buffer: renaming against a stale copy of a
-                    // file the user has edited would preview one thing and write
-                    // another.
-                    app.editor
-                        .buffers
-                        .with_untracked(|bs| {
-                            bs.iter()
-                                .find(|b| b.file.path.as_deref() == Some(p))
-                                .map(|b| b.doc.text().to_string())
-                        })
-                        .or_else(|| std::fs::read_to_string(p).ok())
-                });
-                if plan.is_empty() {
-                    app.rename_textually(&word, &new_name);
-                    return;
-                }
-                out.set(Some(plan));
-            },
-        );
+        let send = create_ext_action(self.cx, move |edit: Option<e_lsp::WorkspaceEdit>| {
+            busy.set(false);
+            let Some(edit) = edit.filter(|e| !e.is_empty()) else {
+                // The server had nothing for us; fall back rather than
+                // leaving the user with a rename that silently did nothing.
+                app.rename_textually(&word, &new_name);
+                return;
+            };
+            let mut plan = crate::rename_preview::plan(&word, &new_name, &edit.edits, |p| {
+                // Prefer the open buffer: renaming against a stale copy of a
+                // file the user has edited would preview one thing and write
+                // another.
+                app.editor
+                    .buffers
+                    .with_untracked(|bs| {
+                        bs.iter()
+                            .find(|b| b.file.path.as_deref() == Some(p))
+                            .map(|b| b.doc.text().to_string())
+                    })
+                    .or_else(|| std::fs::read_to_string(p).ok())
+            });
+            // A file named after the symbol moves with it (a Rust module,
+            // a TypeScript file): after the edits, as confirming does.
+            plan.moves
+                .extend(edit.file_ops.iter().filter_map(|(_, op)| match op {
+                    e_lsp::FileOp::Rename {
+                        old_uri, new_uri, ..
+                    } => Some((e_lsp::uri_to_path(old_uri), e_lsp::uri_to_path(new_uri))),
+                    _ => None,
+                }));
+            if plan.is_empty() {
+                app.rename_textually(&word, &new_name);
+                return;
+            }
+            out.set(Some(plan));
+        });
         std::thread::spawn(move || {
             send(
                 client

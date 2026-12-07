@@ -25,6 +25,14 @@ pub struct Completion {
     /// Bumped per request (and on close); a result for an older generation is
     /// dropped, so a slow server can't overwrite what a newer keystroke showed.
     pub gen: RwSignal<u64>,
+    /// Where the caret was when the items shown were asked for: a server's
+    /// edit range ends relative to it.
+    pub asked_at: RwSignal<usize>,
+    /// A snippet being filled in, Tab by Tab.
+    pub snippet: RwSignal<Option<crate::snippets::Session>>,
+    /// Where a completion just accepted left the caret `(buffer, offset)`:
+    /// the edit it made isn't typing, and mustn't open the popup again.
+    pub accepted_at: RwSignal<Option<(u64, usize)>>,
 }
 
 impl Completion {
@@ -37,6 +45,9 @@ impl Completion {
             buffer_id: RwSignal::new(None),
             start_offset: RwSignal::new(0),
             gen: RwSignal::new(0),
+            asked_at: RwSignal::new(0),
+            snippet: RwSignal::new(None),
+            accepted_at: RwSignal::new(None),
         }
     }
 }

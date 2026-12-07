@@ -440,3 +440,95 @@ fn intelephense_honours_settings_over_workspace_configuration() {
         "indexed once the limit is raised"
     );
 }
+
+// ---- rust-analyzer: trigger characters, snippets, lazy code actions ---------
+
+/// rust-analyzer is on many machines as a rustup proxy that only errors; ask it.
+fn rust_analyzer_available() -> bool {
+    std::process::Command::new("rust-analyzer")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// What a non-PHP server needs from us: completion after its own trigger
+/// character (`.`), function completions as snippets, and code actions whose
+/// edit is only worked out when one is picked (`codeAction/resolve`).
+#[test]
+fn rust_analyzer_completes_after_a_dot_and_resolves_lazy_actions() {
+    if !rust_analyzer_available() {
+        eprintln!("skipping rust_analyzer test: rust-analyzer not installed");
+        return;
+    }
+    let dir = tmp_dir("rust-analyzer");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"ra_it\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let file = dir.join("src/main.rs");
+    let src = "fn main() {\n    let s = String::new();\n    s.\n    let n = 1 + 2;\n}\n";
+    std::fs::write(&file, src).unwrap();
+
+    let client = LspClient::start("rust-analyzer", &[], &dir, Box::new(|_| {}))
+        .expect("rust-analyzer starts");
+    assert!(client.wait_ready(Duration::from_secs(30)));
+    assert!(
+        client.completion_triggers().contains(&'.'),
+        "rust-analyzer asks to be triggered on `.`: {:?}",
+        client.completion_triggers()
+    );
+    assert!(client.supports_code_action_resolve());
+    let uri = path_to_uri(&file);
+    client.did_open(&uri, "rust", 1, src);
+
+    // `s.` on line 2: `len` is offered, as a snippet that leaves the caret
+    // between its parentheses.
+    let mut len = None;
+    for _ in 0..240 {
+        let items = client
+            .completion_triggered(&uri, 2, 6, Some('.'))
+            .unwrap_or_default();
+        len = items.into_iter().find(|i| i.label.starts_with("len"));
+        if len.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let len = len.expect("rust-analyzer offers String::len after `s.`");
+    assert_eq!(
+        len.insert_text_format,
+        Some(lsp_types::InsertTextFormat::SNIPPET),
+        "function completions come as snippets: {len:?}"
+    );
+
+    // `1 + 2` on line 3: "Extract into variable" arrives without its edit,
+    // and resolving it brings the edit.
+    let mut action = None;
+    for _ in 0..40 {
+        let actions = client
+            .code_actions(&uri, 3, 12, 3, 17, &[])
+            .unwrap_or_default();
+        action = actions
+            .into_iter()
+            .find(|a| a.title.contains("Extract into variable"));
+        if action.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let action = action.expect("rust-analyzer offers Extract into variable");
+    assert!(action.edits.is_empty() && action.unresolved.is_some());
+    let resolved = client
+        .resolve_code_action(&action)
+        .expect("resolve succeeds");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        resolved.edits.iter().any(|(_, e)| !e.is_empty()),
+        "the resolved action carries its edit: {resolved:?}"
+    );
+}

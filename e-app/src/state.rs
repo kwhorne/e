@@ -1246,6 +1246,7 @@ fn local_code_actions(
             edits: vec![(uri.to_string(), to_edits(a.edits))],
             command: None,
             server: "e".to_string(),
+            ..Default::default()
         })
         .collect();
     // Refactorings that also bring a new file into being (a FormRequest class).
@@ -1276,6 +1277,7 @@ fn local_code_actions(
                     edits,
                     command: None,
                     server: "e".to_string(),
+                    ..Default::default()
                 }
             }),
     );

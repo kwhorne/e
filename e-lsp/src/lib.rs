@@ -60,14 +60,57 @@ pub struct SignatureInfo {
 /// Some actions carry no edits, only a `command`; running it through
 /// [`LspClient::execute_command`] makes the server send the edits back as a
 /// `workspace/applyEdit` ([`ServerEvent::ApplyEdit`]).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CodeActionItem {
     pub title: String,
     pub edits: Vec<(String, Vec<TextEdit>)>,
-    /// The `command` to execute when `edits` is empty.
+    /// Files the action creates, renames or deletes, in order with `edits`
+    /// (see [`WorkspaceEdit::file_ops`]).
+    pub file_ops: Vec<(usize, FileOp)>,
+    /// The `command` to run — after the edits, when there are any.
     pub command: Option<Value>,
     /// The program that offered it (see [`LspClient::name`]).
     pub server: String,
+    /// The action as the server sent it, when the server fills in its edits
+    /// only on `codeAction/resolve` (see [`LspClient::resolve_code_action`]).
+    pub unresolved: Option<Value>,
+}
+
+/// A file a workspace edit creates, renames or deletes (LSP resource operations).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileOp {
+    Create {
+        uri: String,
+        overwrite: bool,
+        ignore_if_exists: bool,
+    },
+    Rename {
+        old_uri: String,
+        new_uri: String,
+        overwrite: bool,
+        ignore_if_exists: bool,
+    },
+    Delete {
+        uri: String,
+        recursive: bool,
+        ignore_if_not_exists: bool,
+    },
+}
+
+/// A parsed `WorkspaceEdit`: text edits per document, and the file operations
+/// between them. The protocol runs `documentChanges` strictly in order (create a
+/// file, then fill it), so each operation carries the index into `edits` it runs
+/// before; `edits.len()` means after all of them.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceEdit {
+    pub edits: Vec<(String, Vec<TextEdit>)>,
+    pub file_ops: Vec<(usize, FileOp)>,
+}
+
+impl WorkspaceEdit {
+    pub fn is_empty(&self) -> bool {
+        self.edits.iter().all(|(_, e)| e.is_empty()) && self.file_ops.is_empty()
+    }
 }
 
 /// How a server counts `character` in positions (LSP 3.17 `positionEncoding`).
@@ -138,7 +181,7 @@ pub enum ServerEvent {
     /// `workspace/applyEdit`: the server wants these edits applied.
     ApplyEdit {
         label: Option<String>,
-        edits: Vec<(String, Vec<TextEdit>)>,
+        edit: WorkspaceEdit,
     },
     /// `window/showMessage` or `window/showMessageRequest`.
     Message {
@@ -505,10 +548,23 @@ impl<'a> Positions<'a> {
     }
 
     /// Canonicalise every URI and convert every edit of a workspace edit.
-    fn workspace_edit_to_editor(&mut self, edits: &mut [(String, Vec<TextEdit>)]) {
-        for (uri, list) in edits.iter_mut() {
+    fn workspace_edit_to_editor(&mut self, edit: &mut WorkspaceEdit) {
+        for (uri, list) in edit.edits.iter_mut() {
             *uri = normalize_uri(uri);
             self.edits_to_editor(uri, list);
+        }
+        for (_, op) in edit.file_ops.iter_mut() {
+            match op {
+                FileOp::Create { uri, .. } | FileOp::Delete { uri, .. } => {
+                    *uri = normalize_uri(uri)
+                }
+                FileOp::Rename {
+                    old_uri, new_uri, ..
+                } => {
+                    *old_uri = normalize_uri(old_uri);
+                    *new_uri = normalize_uri(new_uri);
+                }
+            }
         }
     }
 }
@@ -702,7 +758,9 @@ impl LspClient {
                     "publishDiagnostics": { "relatedInformation": true },
                     "completion": {
                         "completionItem": {
-                            "snippetSupport": false,
+                            // `${1:arg}` placeholders and Tab between them
+                            // (see the app's snippet support).
+                            "snippetSupport": true,
                             "resolveSupport": {
                                 "properties": ["documentation", "detail", "additionalTextEdits"]
                             }
@@ -716,6 +774,10 @@ impl LspClient {
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                     "codeAction": {
                         "dynamicRegistration": false,
+                        // Servers may leave an action's edit out of the list
+                        // and fill it in when it is picked.
+                        "dataSupport": true,
+                        "resolveSupport": { "properties": ["edit", "command"] },
                         "codeActionLiteralSupport": {
                             "codeActionKind": {
                                 "valueSet": ["quickfix", "refactor", "source", "source.organizeImports"]
@@ -734,7 +796,12 @@ impl LspClient {
                     "configuration": true,
                     "workspaceFolders": true,
                     "applyEdit": true,
-                    "workspaceEdit": { "documentChanges": true },
+                    "workspaceEdit": {
+                        "documentChanges": true,
+                        "resourceOperations": ["create", "rename", "delete"]
+                    },
+                    // Changes on disk are passed on from the file watcher.
+                    "didChangeWatchedFiles": { "dynamicRegistration": false },
                     "symbol": {}
                 }
             },
@@ -1030,11 +1097,27 @@ impl LspClient {
     /// Request completions at a position. Blocking; call off the UI thread.
     /// A newer completion request cancels an older one still in flight.
     pub fn completion(&self, uri: &str, line: u32, character: u32) -> Result<Vec<CompletionItem>> {
+        self.completion_triggered(uri, line, character, None)
+    }
+
+    /// [`Self::completion`], saying which of the server's trigger characters
+    /// (see [`Self::completion_triggers`]) was just typed, if one was.
+    pub fn completion_triggered(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        trigger: Option<char>,
+    ) -> Result<Vec<CompletionItem>> {
         let mut cv = self.positions();
+        let context = match trigger {
+            Some(c) => json!({ "triggerKind": 2, "triggerCharacter": c.to_string() }),
+            None => json!({ "triggerKind": 1 }),
+        };
         let params = json!({
             "textDocument": { "uri": uri },
             "position": self.server_position(&mut cv, uri, line, character),
-            "context": { "triggerKind": 1 }
+            "context": context
         });
         let res =
             self.request_superseding("textDocument/completion", params, Duration::from_secs(5))?;
@@ -1203,24 +1286,82 @@ impl LspClient {
                 let Some(title) = it.get("title").and_then(|t| t.as_str()) else {
                     continue;
                 };
-                let mut edits = parse_workspace_edit(it.get("edit"));
-                cv.workspace_edit_to_editor(&mut edits);
-                // A bare `Command` (no `edit` key) is its own command; a
-                // `CodeAction` carries one under `command`.
-                let command = match it.get("command") {
-                    Some(Value::Object(_)) => it.get("command").cloned(),
-                    Some(Value::String(_)) => Some(it.clone()),
-                    _ => None,
-                };
-                out.push(CodeActionItem {
-                    title: title.to_string(),
-                    edits,
-                    command,
-                    server: self.inner.name.clone(),
-                });
+                out.push(self.code_action_item(&mut cv, title, it));
             }
         }
         Ok(out)
+    }
+
+    fn code_action_item(&self, cv: &mut Positions<'_>, title: &str, it: &Value) -> CodeActionItem {
+        let mut edit = parse_workspace_edit(it.get("edit"));
+        cv.workspace_edit_to_editor(&mut edit);
+        // A bare `Command` (no `edit` key) is its own command; a
+        // `CodeAction` carries one under `command`.
+        let command = match it.get("command") {
+            Some(Value::Object(_)) => it.get("command").cloned(),
+            Some(Value::String(_)) => Some(it.clone()),
+            _ => None,
+        };
+        // Neither an edit nor a command: the server fills them in when the
+        // action is picked (`codeAction/resolve`), if it says it can.
+        let unresolved =
+            (it.get("edit").is_none() && command.is_none() && self.supports_code_action_resolve())
+                .then(|| it.clone());
+        CodeActionItem {
+            title: title.to_string(),
+            edits: edit.edits,
+            file_ops: edit.file_ops,
+            command,
+            server: self.inner.name.clone(),
+            unresolved,
+        }
+    }
+
+    /// Fill in a code action the server left lazy (see
+    /// [`CodeActionItem::unresolved`]). Blocking.
+    pub fn resolve_code_action(&self, item: &CodeActionItem) -> Result<CodeActionItem> {
+        let raw = item
+            .unresolved
+            .clone()
+            .ok_or_else(|| anyhow!("nothing to resolve"))?;
+        let res = self.request("codeAction/resolve", raw, Duration::from_secs(8))?;
+        let mut cv = self.positions();
+        let mut out = self.code_action_item(&mut cv, &item.title, &res);
+        // Asking again would get the same half-answer.
+        out.unresolved = None;
+        Ok(out)
+    }
+
+    /// Whether the server answers `codeAction/resolve`.
+    pub fn supports_code_action_resolve(&self) -> bool {
+        self.capabilities
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.pointer("/codeActionProvider/resolveProvider")
+                    .and_then(|v| v.as_bool())
+            })
+            .unwrap_or(false)
+    }
+
+    /// The characters after which the server wants to be asked for
+    /// completions (`.` for most languages, `->` and `::` endings for PHP,
+    /// `<` in HTML…). Read once per keystroke; the list is short.
+    pub fn completion_triggers(&self) -> Vec<char> {
+        self.capabilities
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.pointer("/completionProvider/triggerCharacters")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|t| t.as_str())
+                            .filter_map(|t| t.chars().next())
+                            .collect()
+                    })
+            })
+            .unwrap_or_default()
     }
 
     /// Run a server command (from a code action without edits). The server
@@ -1264,7 +1405,7 @@ impl LspClient {
         line: u32,
         character: u32,
         new_name: &str,
-    ) -> Result<Vec<(String, Vec<TextEdit>)>> {
+    ) -> Result<WorkspaceEdit> {
         let mut cv = self.positions();
         let params = json!({
             "textDocument": { "uri": uri },
@@ -1446,29 +1587,65 @@ fn param_range(plabel: &Value, sig_label: &str) -> Option<(u32, u32)> {
 
 /// Parse a `WorkspaceEdit` (`changes` or `documentChanges`) into per-URI edits.
 /// Positions are left in the server's encoding; see `Positions`.
-fn parse_workspace_edit(edit: Option<&Value>) -> Vec<(String, Vec<TextEdit>)> {
+/// Parse a `WorkspaceEdit`. `documentChanges` wins when a server sends both
+/// shapes — the protocol says a client that supports it uses it — and it is the
+/// only one that carries file operations.
+fn parse_workspace_edit(edit: Option<&Value>) -> WorkspaceEdit {
+    let mut out = WorkspaceEdit::default();
     let Some(edit) = edit else {
-        return Vec::new();
+        return out;
     };
-    let mut out = Vec::new();
-    if let Some(changes) = edit.get("changes").and_then(|c| c.as_object()) {
-        for (uri, edits) in changes {
-            if let Ok(te) = serde_json::from_value::<Vec<TextEdit>>(edits.clone()) {
-                out.push((uri.clone(), te));
-            }
-        }
-    } else if let Some(dc) = edit.get("documentChanges").and_then(|d| d.as_array()) {
+    if let Some(dc) = edit.get("documentChanges").and_then(|d| d.as_array()) {
         for change in dc {
-            if let (Some(uri), Some(edits)) =
+            if let Some(kind) = change.get("kind").and_then(Value::as_str) {
+                if let Some(op) = parse_file_op(kind, change) {
+                    out.file_ops.push((out.edits.len(), op));
+                }
+            } else if let (Some(uri), Some(edits)) =
                 (change["textDocument"]["uri"].as_str(), change.get("edits"))
             {
                 if let Ok(te) = serde_json::from_value::<Vec<TextEdit>>(edits.clone()) {
-                    out.push((uri.to_string(), te));
+                    out.edits.push((uri.to_string(), te));
                 }
+            }
+        }
+    } else if let Some(changes) = edit.get("changes").and_then(|c| c.as_object()) {
+        for (uri, edits) in changes {
+            if let Ok(te) = serde_json::from_value::<Vec<TextEdit>>(edits.clone()) {
+                out.edits.push((uri.clone(), te));
             }
         }
     }
     out
+}
+
+/// A `CreateFile`, `RenameFile` or `DeleteFile` from `documentChanges`.
+fn parse_file_op(kind: &str, v: &Value) -> Option<FileOp> {
+    let flag = |name: &str| {
+        v.pointer(&format!("/options/{name}"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let uri = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
+    match kind {
+        "create" => Some(FileOp::Create {
+            uri: uri("uri")?,
+            overwrite: flag("overwrite"),
+            ignore_if_exists: flag("ignoreIfExists"),
+        }),
+        "rename" => Some(FileOp::Rename {
+            old_uri: uri("oldUri")?,
+            new_uri: uri("newUri")?,
+            overwrite: flag("overwrite"),
+            ignore_if_exists: flag("ignoreIfExists"),
+        }),
+        "delete" => Some(FileOp::Delete {
+            uri: uri("uri")?,
+            recursive: flag("recursive"),
+            ignore_if_not_exists: flag("ignoreIfNotExists"),
+        }),
+        _ => None,
+    }
 }
 
 /// Extract `(uri, line, character)` from a `Location` or `Location[]` value.
@@ -1679,13 +1856,13 @@ fn respond_to_server_request(msg: &Value, inner: &Inner, on_event: &EventHandler
         }
         "workspace/workspaceFolders" => Ok(json!([{ "uri": inner.root_uri, "name": "root" }])),
         "workspace/applyEdit" => {
-            let mut edits = parse_workspace_edit(params.and_then(|p| p.get("edit")));
-            Positions::new(inner).workspace_edit_to_editor(&mut edits);
+            let mut edit = parse_workspace_edit(params.and_then(|p| p.get("edit")));
+            Positions::new(inner).workspace_edit_to_editor(&mut edit);
             let label = params
                 .and_then(|p| p.get("label"))
                 .and_then(|l| l.as_str())
                 .map(str::to_string);
-            on_event(ServerEvent::ApplyEdit { label, edits });
+            on_event(ServerEvent::ApplyEdit { label, edit });
             Ok(json!({ "applied": true }))
         }
         "window/showMessageRequest" => {
@@ -2052,11 +2229,60 @@ mod tests {
             { "range": { "start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1} }, "newText": "x" }
         ]}]});
         for v in [changes, dc] {
-            let edits = parse_workspace_edit(Some(&v));
+            let edits = parse_workspace_edit(Some(&v)).edits;
             assert_eq!(edits.len(), 1);
             assert_eq!(edits[0].0, "file:///a.php");
             assert_eq!(edits[0].1[0].new_text, "x");
         }
+    }
+
+    #[test]
+    fn document_changes_win_and_keep_file_operations_in_order() {
+        let edit = |text: &str| json!({ "range": { "start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0} }, "newText": text });
+        let v = json!({
+            // A server sending both: the `changes` copy lacks the new file.
+            "changes": { "file:///old.rs": [edit("stale")] },
+            "documentChanges": [
+                { "kind": "create", "uri": "file:///new.rs", "options": { "ignoreIfExists": true } },
+                { "textDocument": { "uri": "file:///new.rs", "version": null }, "edits": [edit("mod x;")] },
+                { "textDocument": { "uri": "file:///lib.rs", "version": 3 }, "edits": [edit("use x;")] },
+                { "kind": "rename", "oldUri": "file:///a.rs", "newUri": "file:///b.rs" },
+                { "kind": "delete", "uri": "file:///gone", "options": { "recursive": true } }
+            ]
+        });
+        let we = parse_workspace_edit(Some(&v));
+        let uris: Vec<&str> = we.edits.iter().map(|(u, _)| u.as_str()).collect();
+        assert_eq!(uris, ["file:///new.rs", "file:///lib.rs"]);
+        assert_eq!(
+            we.file_ops,
+            vec![
+                (
+                    0,
+                    FileOp::Create {
+                        uri: "file:///new.rs".into(),
+                        overwrite: false,
+                        ignore_if_exists: true
+                    }
+                ),
+                (
+                    2,
+                    FileOp::Rename {
+                        old_uri: "file:///a.rs".into(),
+                        new_uri: "file:///b.rs".into(),
+                        overwrite: false,
+                        ignore_if_exists: false
+                    }
+                ),
+                (
+                    2,
+                    FileOp::Delete {
+                        uri: "file:///gone".into(),
+                        recursive: true,
+                        ignore_if_not_exists: false
+                    }
+                ),
+            ]
+        );
     }
 
     /// A client over a dead channel: nothing is written, but the mirror and the

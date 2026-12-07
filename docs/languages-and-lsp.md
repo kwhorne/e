@@ -164,7 +164,10 @@ grouped by file. Click an entry to jump straight to the issue.
 
 Press **`⌘.`** to request code actions from the language server at the cursor or
 selection: quick fixes for diagnostics and refactors such as *extract variable*
-and *extract method*. Pick one from the list to apply its edit. What's offered
+and *extract method*. Pick one from the list to apply its edit — servers that
+work out an action's edit only once it's picked (rust-analyzer, for one) are
+asked for it then, and an edit that creates, renames or deletes a file does
+that too (a deleted file goes to the Trash). What's offered
 depends on the server (e.g. rust-analyzer is rich here; some servers offer
 little). Symbol rename is **`F2`**; a document **outline** of the active file
 sits in the sidebar.
@@ -179,9 +182,20 @@ sits in the sidebar.
   directives.
 - Completion combines LSP suggestions with built-in **snippets** (per-language
   templates) and, for Laravel projects, [helper completions](laravel.md).
-- Accepting a snippet places the caret at the first placeholder.
-- Define your own snippets in `config.json` under `snippets` (per language):
-  `"snippets": { "php": [ { "prefix": "dd", "body": "dd($0);" } ] }`.
+- Accepting a snippet selects its first placeholder; type over it, then
+  **`Tab`** goes to the next one and **`⇧Tab`** back — while a snippet is
+  being filled in, `Enter` takes a suggestion and `Tab` doesn't. `Esc`, or
+  moving the caret out of the placeholder, ends the snippet. Servers' completions with
+  placeholders (a function's arguments, say) work the same way.
+- Define your own snippets in `config.json` under `snippets` (per language),
+  in the snippet syntax VS Code uses: `$1`, `${1:placeholder}`,
+  `${1|one,two|}`, and `$0` for where the caret ends:
+  `"snippets": { "php": [ { "prefix": "log", "body": "Log::${1:info}('$2', $0);" } ] }`.
+  A `$name` that isn't a number stays as written, so PHP variables need no
+  escaping; `\$` is a literal `$` where one is followed by a digit.
+- Completion opens by itself on a word, `->` and `::`, and on whichever
+  characters the language server asks for (`.` in Rust, TypeScript, Python
+  and Go, `<` in HTML…).
 - Signature help shows the active parameter as you type arguments.
 
 ### Inline AI completion

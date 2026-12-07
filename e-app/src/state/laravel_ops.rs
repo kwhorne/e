@@ -817,6 +817,7 @@ impl AppState {
                     edits: vec![(path_to_uri(&f.path), f.edits)],
                     command: None,
                     server: "e".to_string(),
+                    ..Default::default()
                 })
                 .collect();
         out.extend(self.env_fix_actions(uri, &at, &root, &read));
@@ -881,6 +882,7 @@ impl AppState {
                     .collect(),
                 command: None,
                 server: "e".to_string(),
+                ..Default::default()
             })
             .collect()
     }

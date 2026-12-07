@@ -16,13 +16,11 @@ use floem::views::editor::text::Document;
 
 use e_core::language::Language;
 use e_lsp::{path_to_uri, SignatureInfo};
-use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
+use lsp_types::{CompletionItem, CompletionTextEdit, InsertTextFormat, TextEdit};
 use serde_json::{json, Value};
 
 use crate::laravel::{self, LaravelData};
-use crate::state::{
-    dedup_by_label, fan_out, is_word_char, line_indent, word_start, AppState, Buffer,
-};
+use crate::state::{dedup_by_label, fan_out, is_word_char, word_start, AppState, Buffer};
 use crate::{builtin_completion, framework_completion, snippets};
 
 /// Sentinel `buffer_id` marking the completion popup as owned by the SQL console
@@ -34,6 +32,18 @@ impl AppState {
 
     /// After an edit in a PHP buffer, decide whether to (re)trigger completion.
     pub fn autocomplete_after_edit(&self, buffer_id: u64) {
+        // The edit was a completion being accepted, not typing.
+        // So is the import it brings, as long as the caret stays put.
+        if let Some((bid, at)) = self.completion.accepted_at.get_untracked() {
+            let caret = self
+                .buffer_by_id(buffer_id)
+                .and_then(|b| b.editor.get_untracked())
+                .map(|e| e.cursor.get_untracked().offset());
+            if bid == buffer_id && caret == Some(at) {
+                return;
+            }
+            self.completion.accepted_at.set(None);
+        }
         // Laravel helper strings take priority over generic PHP completion.
         if self.try_laravel_completion(buffer_id) {
             return;
@@ -69,11 +79,18 @@ impl AppState {
             _ => {}
         }
 
+        // A word goes on; `->` and `::` always ask; any other character asks
+        // when a server for the file lists it as one of its own triggers
+        // (`.` for most languages, `<` in HTML, `$` and `\` for PHP…).
         let trigger = match last {
             Some(c) if is_word_char(c) => true,
-            Some('>') => prev == Some('-'),
-            Some(':') => prev == Some(':'),
-            _ => false,
+            Some('>') if prev == Some('-') => true,
+            Some(':') if prev == Some(':') => true,
+            Some(c) => self
+                .lsp_clients_for(buf.file.language)
+                .iter()
+                .any(|client| client.completion_triggers().contains(&c)),
+            None => false,
         };
 
         if trigger {
@@ -590,11 +607,23 @@ impl AppState {
         comp.start_offset.set(start);
         comp.anchor.set(anchor);
 
-        // Snippets are a table lookup. The built-ins — keywords, every word in
-        // the buffer, and Eloquent columns (which reads the model's class file
-        // for its table) — scan the whole document, so with a language server
-        // in play they run on the request thread alongside it.
-        let snippet_items = snippets::completion_items(buf.file.language, &word);
+        // Snippets are a table lookup — offered once a word is begun, not after
+        // `->` or `.`, where only members make sense. The built-ins — keywords,
+        // every word in the buffer, and Eloquent columns (which reads the
+        // model's class file for its table) — scan the whole document, so with
+        // a language server in play they run on the request thread alongside it.
+        let snippet_items = if word.is_empty() {
+            Vec::new()
+        } else {
+            snippets::completion_items(buf.file.language, &word)
+        };
+        // The character just typed, when it isn't part of a word: servers that
+        // list it among their triggers are told so.
+        let typed = text[..offset.min(text.len())]
+            .chars()
+            .next_back()
+            .filter(|c| !is_word_char(*c));
+        let lsp_word = word.clone();
         let language = buf.file.language;
         let root = self.root.get_untracked();
         let schema = self.db.schema_cache.get_untracked();
@@ -615,6 +644,7 @@ impl AppState {
                 comp.open.set(false);
             } else {
                 comp.items.set(items);
+                comp.asked_at.set(offset);
                 comp.selected.set(0);
                 comp.open.set(true);
             }
@@ -646,14 +676,16 @@ impl AppState {
                     // resolving an item later (for its `use` import) has to go
                     // back to the same server.
                     let per_server = fan_out(&clients, |client| {
+                        let trigger = typed.filter(|c| client.completion_triggers().contains(c));
                         client
-                            .completion(&uri, line as u32, col as u32)
+                            .completion_triggered(&uri, line as u32, col as u32, trigger)
                             .unwrap_or_default()
                             .into_iter()
                             .map(|it| tag_source(it, client.name()))
                             .collect::<Vec<_>>()
                     });
-                    send((per_server.into_iter().flatten().collect(), builtin_items));
+                    let lsp = rank_server_items(&lsp_word, per_server.into_iter().flatten());
+                    send((lsp, builtin_items));
                 });
             }
             _ => {
@@ -719,37 +751,38 @@ impl AppState {
 
         if is_snippet {
             if let Some(body) = snippets::body(buf.file.language, &label) {
-                let text = buf.doc.text().to_string();
-                let indent = line_indent(&text, start);
-                let (expanded, caret) = snippets::expand(&body, &indent);
-                buf.doc.edit_single(
-                    Selection::region(start, end),
-                    &expanded,
-                    EditType::InsertChars,
-                );
-                let pos = start + caret;
-                editor.cursor.set(Cursor::new(
-                    CursorMode::Insert(Selection::caret(pos)),
-                    None,
-                    None,
-                ));
+                self.insert_snippet(&buf, start, end, &body);
                 return true;
             }
         }
 
         // The server's own edit range beats our word start when it has one: it
         // knows exactly what it meant to replace (`$this->na` and friends). Its
-        // end was the caret at request time; the caret is the end now.
-        let (start, insert) = match &item.text_edit {
-            Some(CompletionTextEdit::Edit(e)) => (
-                editor
+        // end was measured from the caret when it was asked; what it reached
+        // past the caret then (the rest of a word completed in the middle) is
+        // past the caret now.
+        let asked_at = comp.asked_at.get_untracked();
+        let (start, end, insert) = match &item.text_edit {
+            Some(CompletionTextEdit::Edit(e)) => {
+                let s = editor
                     .offset_of_line_col(
                         e.range.start.line as usize,
                         e.range.start.character as usize,
                     )
-                    .min(end),
-                e.new_text.clone(),
-            ),
+                    .min(end);
+                let mut until = end;
+                if e.range.end.line == e.range.start.line {
+                    let server_end = editor.offset_of_line_col(
+                        e.range.end.line as usize,
+                        e.range.end.character as usize,
+                    );
+                    // Counted on from the caret within its line (which
+                    // also keeps it on a character boundary).
+                    let (l, c) = editor.offset_to_line_col(end);
+                    until = editor.offset_of_line_col(l, c + server_end.saturating_sub(asked_at));
+                }
+                (s, until, e.new_text.clone())
+            }
             Some(CompletionTextEdit::InsertAndReplace(e)) => (
                 editor
                     .offset_of_line_col(
@@ -757,10 +790,18 @@ impl AppState {
                         e.insert.start.character as usize,
                     )
                     .min(end),
+                end,
                 e.new_text.clone(),
             ),
-            None => (start, insert),
+            None => (start, end, insert),
         };
+        // A server's snippet (`name(${1:arg})`): placeholders and Tab.
+        if item.insert_text_format == Some(InsertTextFormat::SNIPPET) {
+            let inserted = self.insert_snippet(&buf, start, end, &insert);
+            let delta = inserted as isize - (end - start) as isize;
+            self.apply_completion_extras(&buf, item.clone(), start, delta);
+            return true;
+        }
         buf.doc.edit_single(
             Selection::region(start, end),
             &insert,
@@ -774,11 +815,91 @@ impl AppState {
             None,
             None,
         ));
+        self.completion.accepted_at.set(Some((bid, pos)));
         // Imports and the like: attached to the item, or fetched from the
         // server that offered it. Shifted past the text we just inserted.
         let delta = insert.len() as isize - (end - start) as isize;
         self.apply_completion_extras(&buf, item.clone(), start, delta);
         true
+    }
+
+    /// Replace `start..end` with a snippet body and put the caret on its
+    /// first stop (its placeholder selected); Tab goes on from there. Returns
+    /// the length of the text inserted.
+    fn insert_snippet(&self, buf: &Buffer, start: usize, end: usize, body: &str) -> usize {
+        let Some(editor) = buf.editor.get_untracked() else {
+            return 0;
+        };
+        let indent = {
+            let text = buf.doc.text();
+            let line_start = text.offset_of_line(text.line_of_offset(start));
+            text.slice_to_cow(line_start..start)
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect::<String>()
+        };
+        let expanded = snippets::expand(body, &indent);
+        buf.doc.edit_single(
+            Selection::region(start, end),
+            &expanded.text,
+            EditType::InsertChars,
+        );
+        self.close_completion();
+        let len = buf.doc.text().len();
+        let session = snippets::Session::start(buf.id, &expanded, start, len);
+        let (s, e) = session.as_ref().map(|ses| ses.stops[0]).unwrap_or_else(|| {
+            let (s, e) = expanded.stops[0];
+            (start + s, start + e)
+        });
+        editor.cursor.set(Cursor::new(
+            CursorMode::Insert(Selection::region(s, e)),
+            None,
+            None,
+        ));
+        // Not typing: no popup over the placeholder to take the Tab.
+        let caret = editor.cursor.get_untracked().offset();
+        self.completion.accepted_at.set(Some((buf.id, caret)));
+        self.completion.snippet.set(session);
+        expanded.text.len()
+    }
+
+    /// Tab (`by` 1) or ⇧Tab (-1) in a snippet being filled in: select the
+    /// next stop. False when there is no snippet, or the caret has left it —
+    /// then Tab is Tab.
+    pub fn snippet_jump(&self, by: isize) -> bool {
+        let Some(mut session) = self.completion.snippet.get_untracked() else {
+            return false;
+        };
+        let active = self.active_buffer();
+        let Some((buf, editor)) = active
+            .filter(|b| b.id == session.buffer_id)
+            .and_then(|b| Some((b.clone(), b.editor.get_untracked()?)))
+        else {
+            self.completion.snippet.set(None);
+            return false;
+        };
+        let caret = editor.cursor.get_untracked().offset();
+        let len = buf.doc.text().len();
+        let Some((s, e)) = session.advance(by, caret, len) else {
+            self.completion.snippet.set(None);
+            return false;
+        };
+        self.close_completion();
+        editor.cursor.set(Cursor::new(
+            CursorMode::Insert(Selection::region(s, e)),
+            None,
+            None,
+        ));
+        let done = session.finished();
+        self.completion.snippet.set((!done).then_some(session));
+        true
+    }
+
+    /// Esc, or a click elsewhere: the snippet is done.
+    pub fn end_snippet(&self) {
+        if self.completion.snippet.with_untracked(Option::is_some) {
+            self.completion.snippet.set(None);
+        }
     }
 
     /// Apply a completion's `additionalTextEdits` — typically the `use` import
@@ -794,7 +915,7 @@ impl AppState {
     ) {
         let (source, item) = untag_source(item);
         if let Some(extra) = item.additional_text_edits.clone().filter(|e| !e.is_empty()) {
-            Self::apply_additional_edits(buf, &extra, insert_start, delta);
+            self.apply_additional_edits(buf, &extra, insert_start, delta);
             return;
         }
         let (Some(source), Some(uri)) = (source, buf.uri.clone()) else {
@@ -819,7 +940,7 @@ impl AppState {
                     return;
                 };
                 if let Some(buf) = app.buffer_by_id(bid) {
-                    Self::apply_additional_edits(&buf, &extra, insert_start, delta);
+                    app.apply_additional_edits(&buf, &extra, insert_start, delta);
                 }
             },
         );
@@ -829,7 +950,13 @@ impl AppState {
     /// at or past `insert_start` has moved by `delta` bytes since. Applied
     /// last-first so earlier offsets stay valid, and the caret is carried along
     /// (direct document edits don't move it).
-    fn apply_additional_edits(buf: &Buffer, edits: &[TextEdit], insert_start: usize, delta: isize) {
+    fn apply_additional_edits(
+        &self,
+        buf: &Buffer,
+        edits: &[TextEdit],
+        insert_start: usize,
+        delta: isize,
+    ) {
         let Some(editor) = buf.editor.get_untracked() else {
             return;
         };
@@ -869,6 +996,11 @@ impl AppState {
                 None,
                 None,
             ));
+            // The accepted completion moved down with the import.
+            let accepted = self.completion.accepted_at;
+            if accepted.get_untracked().is_some_and(|(b, _)| b == buf.id) {
+                accepted.set(Some((buf.id, pos)));
+            }
         }
     }
 
@@ -1141,6 +1273,30 @@ impl AppState {
 /// Remember which server offered an item, inside its `data` — a field that is
 /// opaque to us and travels with the item through merging and dedup. Undone by
 /// [`untag_source`] before the item goes back to the server.
+/// What the servers offered, narrowed to what the word typed so far matches
+/// (fuzzily, on each item's `filterText`) and best first. Servers such as
+/// rust-analyzer send every member once and leave narrowing to the editor; the
+/// popup otherwise kept the whole list as you typed. Ties keep the servers'
+/// own ranking (`sortText`).
+pub(crate) fn rank_server_items(
+    word: &str,
+    items: impl IntoIterator<Item = CompletionItem>,
+) -> Vec<CompletionItem> {
+    let mut scored: Vec<(i32, CompletionItem)> = items
+        .into_iter()
+        .filter_map(|item| {
+            let text = item.filter_text.as_deref().unwrap_or(&item.label);
+            let score = crate::fuzzy::match_score(word, text)?.score;
+            Some((score, item))
+        })
+        .collect();
+    scored.sort_by(|(sa, a), (sb, b)| {
+        let rank = |i: &CompletionItem| i.sort_text.clone().unwrap_or_else(|| i.label.clone());
+        sb.cmp(sa).then_with(|| rank(a).cmp(&rank(b)))
+    });
+    scored.into_iter().map(|(_, item)| item).collect()
+}
+
 fn tag_source(mut item: CompletionItem, server: &str) -> CompletionItem {
     item.data = Some(json!({ "e_source": server, "data": item.data }));
     item
@@ -1178,6 +1334,33 @@ mod source_tag_tests {
         assert_eq!(source.as_deref(), Some("intelephense"));
         assert_eq!(back.data, Some(json!({ "id": 42 })));
         assert_eq!(back.label, "User");
+    }
+
+    #[test]
+    fn server_items_narrow_to_the_word_and_keep_the_servers_ranking() {
+        let item = |label: &str, sort: &str| CompletionItem {
+            label: label.into(),
+            sort_text: Some(sort.into()),
+            ..Default::default()
+        };
+        let items = vec![
+            item("split_off", "1"),
+            item("len", "3"),
+            item("is_empty", "2"),
+            item("truncate", "0"),
+        ];
+        let labels = |v: Vec<CompletionItem>| v.into_iter().map(|i| i.label).collect::<Vec<_>>();
+        // Nothing typed after the `.`: everything, in the server's order.
+        assert_eq!(
+            labels(rank_server_items("", items.clone())),
+            ["truncate", "split_off", "is_empty", "len"]
+        );
+        // `le`: what doesn't contain it goes; `len` matches at the start.
+        assert_eq!(labels(rank_server_items("le", items.clone())), ["len"]);
+        // `filterText` is what's matched, when the server gives one.
+        let mut var = item("foo", "0");
+        var.filter_text = Some("$foo".into());
+        assert_eq!(labels(rank_server_items("$f", vec![var])), ["foo"]);
     }
 
     #[test]

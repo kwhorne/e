@@ -82,6 +82,10 @@ pub struct Changes {
     pub paths: BTreeSet<PathBuf>,
     /// Something was created, removed or renamed (the file tree changes).
     pub structure: bool,
+    /// The paths among `paths` that were created, removed or renamed rather
+    /// than only written to — what tells a language server "created" from
+    /// "changed" (see [`watched_file_changes`]).
+    pub moved: BTreeSet<PathBuf>,
     /// HEAD may have moved: `HEAD` or `logs/HEAD` in the git dir changed.
     pub head: bool,
     /// The git index changed.
@@ -351,6 +355,9 @@ fn gather(
                         }
                     };
                     if seen {
+                        if structure {
+                            batch.moved.insert(path.clone());
+                        }
                         batch.paths.insert(path);
                         first.get_or_insert_with(Instant::now);
                         last = Instant::now();
@@ -399,12 +406,54 @@ pub fn laravel_relevant(rel: &str, structure: bool) -> bool {
         || (structure && rel.starts_with("resources/views/"))
 }
 
+/// A batch as `workspace/didChangeWatchedFiles` tells it: `(uri, type)`,
+/// with 1 created, 2 changed, 3 deleted. Gone is deleted, whatever the event
+/// said; a path that came or moved and is there is created. The git dir and
+/// Laravel's log are nothing a language server reads.
+pub fn watched_file_changes(
+    root: &Path,
+    changes: &Changes,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<(String, u32)> {
+    changes
+        .paths
+        .iter()
+        .filter(|p| {
+            p.strip_prefix(root)
+                .is_ok_and(|r| !r.starts_with(".git") && !r.starts_with("storage"))
+        })
+        .map(|p| {
+            let kind = if !exists(p) {
+                3
+            } else if changes.moved.contains(p) {
+                1
+            } else {
+                2
+            };
+            (e_lsp::path_to_uri(p), kind)
+        })
+        .collect()
+}
+
 impl crate::state::AppState {
     /// A batch of changes made on disk outside `e` (or by it): bring what
     /// depends on them up to date.
     pub(crate) fn on_disk_changes(&self, changes: Changes) {
         let root = self.root.get_untracked();
         let root = root.canonicalize().unwrap_or(root);
+        // Language servers learn of files changed behind their back — a
+        // `git checkout`, `composer dump-autoload`, an agent writing a class —
+        // instead of working from their stale index until restarted.
+        let watched = watched_file_changes(&root, &changes, Path::exists);
+        if !watched.is_empty() {
+            let clients: Vec<_> = self
+                .lsp
+                .clients
+                .with_untracked(|m| m.values().filter(|c| c.is_alive()).cloned().collect());
+            for client in clients {
+                client.did_change_watched_files(&watched);
+            }
+        }
         let rels: Vec<String> = changes
             .paths
             .iter()
@@ -493,6 +542,37 @@ mod tests {
         // A top-level file named like a skipped folder is still a file.
         assert!(yes("build"));
         assert!(!relevant(root, Path::new("/elsewhere/x.php")));
+    }
+
+    #[test]
+    fn language_servers_hear_created_changed_and_deleted() {
+        let root = Path::new("/p");
+        let changes = Changes {
+            paths: [
+                "/p/app/New.php",
+                "/p/app/Old.php",
+                "/p/app/Gone.php",
+                "/p/.git/index",
+                "/p/storage/logs/laravel.log",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+            moved: ["/p/app/New.php", "/p/app/Gone.php"]
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            ..Default::default()
+        };
+        let got = watched_file_changes(root, &changes, |p| !p.ends_with("Gone.php"));
+        assert_eq!(
+            got,
+            vec![
+                ("file:///p/app/Gone.php".to_string(), 3),
+                ("file:///p/app/New.php".to_string(), 1),
+                ("file:///p/app/Old.php".to_string(), 2),
+            ]
+        );
     }
 
     #[test]

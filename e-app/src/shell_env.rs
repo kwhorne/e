@@ -106,7 +106,10 @@ pub fn login_shell_path(timeout: Duration) -> Option<String> {
         return None;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    let script = format!("printf '{MARKER}%s{MARKER}' \"$PATH\"");
+    // `printenv` prints PATH as it is exported, `:`-separated, whatever the
+    // shell: in fish `"$PATH"` is a list joined with spaces, which read as
+    // one long, missing directory and left every tool "not installed".
+    let script = format!("printf %s {MARKER}; printenv PATH; printf %s {MARKER}");
     let mut child = Command::new(&shell)
         .args(["-ilc", &script])
         .stdin(Stdio::null())
@@ -169,6 +172,48 @@ mod tests {
         assert_eq!(extract(out).as_deref(), Some("/a/bin:/b/bin"));
         assert_eq!(extract("nothing here"), None);
         assert_eq!(extract("__E_PATH____E_PATH__"), None);
+    }
+
+    /// `printenv`'s line break is not part of the PATH.
+    #[test]
+    fn extracts_printenvs_output() {
+        let out = "__E_PATH__/a/bin:/b/bin\n__E_PATH__";
+        assert_eq!(extract(out).as_deref(), Some("/a/bin:/b/bin"));
+    }
+
+    /// Whatever the shell, the PATH comes `:`-separated. fish, when it is
+    /// installed, is the one that used to give it with spaces.
+    #[cfg(unix)]
+    #[test]
+    fn every_shell_reports_a_colon_separated_path() {
+        for shell in [
+            "/bin/sh",
+            "/bin/bash",
+            "/bin/zsh",
+            "/opt/homebrew/bin/fish",
+            "/usr/bin/fish",
+        ] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let out = Command::new(shell)
+                .args([
+                    "-c",
+                    &format!("printf %s {MARKER}; printenv PATH; printf %s {MARKER}"),
+                ])
+                .env("PATH", "/usr/bin:/bin:/usr/sbin")
+                .output()
+                .expect("the shell runs");
+            // The rc files may add their own; ours are there as entries.
+            let path = extract(&String::from_utf8_lossy(&out.stdout)).unwrap_or_default();
+            let entries: Vec<&str> = path.split(':').collect();
+            assert!(
+                ["/usr/bin", "/bin", "/usr/sbin"]
+                    .iter()
+                    .all(|e| entries.contains(e)),
+                "{shell}: {path}"
+            );
+        }
     }
 
     #[test]

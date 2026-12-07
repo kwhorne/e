@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Full-screen programs work in the terminal.** It now runs on a complete
+  xterm emulator (the `vt100` crate): `vim`, `less`, `htop` and `git log`'s
+  pager draw on the alternate screen, and when they quit the screen they
+  covered comes back and their output stays out of the scrollback. Scroll
+  regions, application cursor keys and inverse video work too.
+- **Resizing the panel no longer loses the prompt.** Shrinking it moves the
+  top lines into the scrollback and growing it brings them back; before,
+  shrinking cut lines off the bottom, where the prompt is.
+- **Split panes each get their own width.** Both shells were told the
+  width of the whole panel, so lines in a split ran off the right edge.
+- **Keys reach programs as xterm sends them**: Shift/Ctrl/Alt with the
+  arrows, Home, End, Page Up/Down, Insert, Delete and F1–F12, Shift+Tab,
+  `Ctrl+Space`, `Ctrl+[`, `⌥←`/`⌥→` a word at a time, Alt as Meta on Linux
+  and Windows. Home and End move to the start and end of a zsh prompt (they
+  did nothing there).
+- **F-keys go to a full-screen program** (`htop`'s `F10`) while it runs, and
+  stay the editor's at a shell prompt.
+- **The mouse wheel scrolls `less`, `man` and `vim`** instead of the
+  scrollback behind them.
+- **The terminal answers programs' queries** for the cursor position and
+  device attributes, which it ignored.
+- **Closing a terminal ends its shell** (`SIGHUP` to its process group, then
+  reaped) instead of leaving it running in the background.
+- **fish users get their PATH.** The login shell's PATH was read as
+  `"$PATH"`, which fish joins with spaces, so every tool looked missing.
+- The terminal tab is named after the shell (`zsh 1`, `fish 1`).
+
 ## [0.32.0] - 2026-12-07
 
 ### Fixed

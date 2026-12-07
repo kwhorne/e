@@ -203,19 +203,73 @@ impl AppState {
         }
     }
 
-    /// Resize every terminal to the pane size.
-    pub fn resize_terminal(&self, rows: usize, cols: usize) {
-        self.term.sessions.with_untracked(|ts| {
-            for t in ts {
-                t.term.borrow().resize(rows, cols);
-            }
-        });
+    /// A pane took a new size: its terminal takes it. Only that one — with
+    /// the panel split, each pane's shell has its own width, and resizing
+    /// every session to whichever pane spoke last had the two fight.
+    pub fn resize_term_pane(&self, pane: u8, rows: usize, cols: usize) {
+        self.term
+            .sizes
+            .update(|s| s[pane.min(1) as usize] = Some((rows, cols)));
+        if let Some(t) = self
+            .pane_active(pane)
+            .get_untracked()
+            .and_then(|id| self.term_by_id(id))
+        {
+            t.borrow().resize(rows, cols);
+        }
+    }
+
+    /// A terminal shown in a pane takes that pane's size (it may have been
+    /// started, or last shown, at another).
+    pub(crate) fn fit_term_to_pane(&self, pane: u8, id: Option<u64>) {
+        let size = self.term.sizes.with_untracked(|s| s[pane.min(1) as usize]);
+        if let (Some((rows, cols)), Some(t)) = (size, id.and_then(|i| self.term_by_id(i))) {
+            t.borrow().resize(rows, cols);
+        }
     }
 
     pub fn term_runs_of(&self, id: Option<u64>) -> Vec<Vec<e_term::Run>> {
+        let rgb = |c: floem::peniko::Color| {
+            let c = c.to_rgba8();
+            (c.r, c.g, c.b)
+        };
+        let defaults = (rgb(crate::theme::fg()), rgb(crate::theme::bg_deep()));
         id.and_then(|i| self.term_by_id(i))
-            .map(|t| t.borrow().snapshot_runs())
+            .map(|t| t.borrow().snapshot_runs_with(defaults))
             .unwrap_or_default()
+    }
+
+    /// Whether terminal `id`'s program wants application cursor keys.
+    pub fn term_app_cursor(&self, id: Option<u64>) -> bool {
+        id.and_then(|i| self.term_by_id(i))
+            .is_some_and(|t| t.borrow().application_cursor())
+    }
+
+    /// Whether terminal `id` shows a full-screen program (the alternate screen).
+    pub fn term_alt_screen(&self, id: Option<u64>) -> bool {
+        id.and_then(|i| self.term_by_id(i))
+            .is_some_and(|t| t.borrow().alternate_screen())
+    }
+
+    /// The wheel over a terminal: the scrollback at a prompt; in a
+    /// full-screen program, which has no scrollback, arrow keys — `less`,
+    /// `man` and `git log` scroll with it, as in other terminals.
+    pub fn term_wheel(&self, id: Option<u64>, up: bool, lines: usize) {
+        let Some(t) = id.and_then(|i| self.term_by_id(i)) else {
+            return;
+        };
+        if t.borrow().alternate_screen() {
+            let app = t.borrow().application_cursor();
+            let key: &[u8] = match (up, app) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            t.borrow_mut().write(&key.repeat(lines.min(10)));
+            return;
+        }
+        self.term_scroll(id, up, lines);
     }
 
     pub fn term_cursor_of(&self, id: Option<u64>) -> Option<(usize, usize)> {
@@ -269,4 +323,15 @@ pub struct TerminalPanel {
     pub rx: floem::reactive::RwSignal<Option<std::sync::mpsc::Receiver<()>>>,
     /// Height of the bottom terminal panel (drag-resizable).
     pub height: floem::reactive::RwSignal<f64>,
+    /// Each pane's size in `(rows, cols)`, once laid out.
+    pub sizes: floem::reactive::RwSignal<[Option<(usize, usize)>; 2]>,
+}
+
+/// The shell's name for a terminal tab: `zsh`, `bash`, `fish`.
+pub(crate) fn shell_name() -> String {
+    let shell = e_term::default_shell();
+    std::path::Path::new(&shell)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(shell)
 }

@@ -1916,6 +1916,7 @@ impl AppState {
                 tick: RwSignal::new(0),
                 rx: RwSignal::new(Some(term_rx)),
                 height: RwSignal::new(320.0),
+                sizes: RwSignal::new([None, None]),
             },
             runtime: RuntimePanel {
                 open: RwSignal::new(false),

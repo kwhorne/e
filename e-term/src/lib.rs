@@ -1,355 +1,144 @@
-//! A small PTY-backed terminal with a minimal VT100 screen model.
+//! A PTY-backed terminal.
 //!
-//! Not a full terminal emulator — it handles printing, the common control
-//! characters, cursor movement and erase sequences, which covers shells and
-//! ordinary command output. Complex full-screen TUIs are out of scope.
+//! The screen model is [`vt100`]: the alternate screen (`less`, `vim`,
+//! `htop`, `git log` leave the scrollback as it was), scroll regions,
+//! inserting and deleting lines and characters, application cursor keys,
+//! wide characters, and a resize that pushes the top into the scrollback
+//! instead of cutting off the bottom. What the program asks of the terminal
+//! (where the cursor is, what kind of terminal it is) is answered here, since
+//! some programs wait for the answer.
 
 use std::io::{Read, Write};
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use vte::{Params, Parser, Perform};
 
-/// One screen cell: a character with optional foreground / background colours.
-#[derive(Clone, Copy, PartialEq)]
-pub struct Cell {
-    pub ch: char,
-    pub fg: Option<(u8, u8, u8)>,
-    pub bg: Option<(u8, u8, u8)>,
-}
-
-impl Cell {
-    const BLANK: Cell = Cell {
-        ch: ' ',
-        fg: None,
-        bg: None,
-    };
-}
+/// An RGB colour.
+pub type Rgb = (u8, u8, u8);
 
 /// A coloured run of text within a line: `(text, fg, bg)`.
-pub type Run = (String, Option<(u8, u8, u8)>, Option<(u8, u8, u8)>);
+pub type Run = (String, Option<Rgb>, Option<Rgb>);
 
 /// Maximum number of scrolled-off lines kept for scrollback.
 const SCROLLBACK_MAX: usize = 5000;
 
-/// Group a row of cells into coloured runs by `(fg, bg)`. Trailing blank cells
-/// are dropped unless they carry a background colour (so highlighted regions,
-/// e.g. selected/diff lines, still render).
-fn line_runs(row: &[Cell]) -> Vec<Run> {
-    let last = row
-        .iter()
-        .rposition(|c| c.ch != ' ' || c.bg.is_some())
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let mut runs: Vec<Run> = Vec::new();
-    let mut cur = String::new();
-    let mut cur_fg = None;
-    let mut cur_bg = None;
-    for (i, cell) in row[..last].iter().enumerate() {
-        if i == 0 {
-            cur_fg = cell.fg;
-            cur_bg = cell.bg;
-        } else if cell.fg != cur_fg || cell.bg != cur_bg {
-            runs.push((std::mem::take(&mut cur), cur_fg, cur_bg));
-            cur_fg = cell.fg;
-            cur_bg = cell.bg;
-        }
-        cur.push(cell.ch);
-    }
-    if !cur.is_empty() {
-        runs.push((cur, cur_fg, cur_bg));
-    }
-    runs
+/// The colours an inverse-video cell swaps when it has none of its own
+/// (`less`'s status line, `vim`'s): light text on the dark panel.
+const DEFAULT_COLORS: (Rgb, Rgb) = ((0xab, 0xb2, 0xbf), (0x1e, 0x22, 0x27));
+
+type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Answers the program's questions about the terminal, through the PTY.
+struct Replies {
+    writer: SharedWriter,
 }
 
-/// A character grid with a cursor.
-pub struct Screen {
-    pub rows: usize,
-    pub cols: usize,
-    grid: Vec<Vec<Cell>>,
-    /// Lines that scrolled off the top, oldest first (capped).
-    scrollback: std::collections::VecDeque<Vec<Cell>>,
-    /// How many lines the view is scrolled up from the live bottom (0 = bottom).
-    scroll: usize,
-    cx: usize,
-    cy: usize,
-    fg: Option<(u8, u8, u8)>,
-    bg: Option<(u8, u8, u8)>,
-    /// The program asked for bracketed paste (`CSI ? 2004 h`): pasted text
-    /// is to come wrapped, so the shell takes it as typed text rather than
-    /// running each line as it arrives.
-    bracketed_paste: bool,
+impl vt100::Callbacks for Replies {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        _i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        if let Some(reply) = reply_to(screen.cursor_position(), i1, params, c) {
+            if let Ok(mut w) = self.writer.lock() {
+                let _ = w.write_all(&reply);
+                let _ = w.flush();
+            }
+        }
+    }
 }
 
-impl Screen {
-    fn new(rows: usize, cols: usize) -> Self {
-        Self {
-            rows,
-            cols,
-            grid: vec![vec![Cell::BLANK; cols]; rows],
-            scrollback: std::collections::VecDeque::new(),
-            scroll: 0,
-            cx: 0,
-            cy: 0,
-            fg: None,
-            bg: None,
-            bracketed_paste: false,
-        }
+/// The answer to a query: the cursor position (`CSI 6 n`), "all is well"
+/// (`CSI 5 n`), and what terminal this is (`CSI c`, `CSI > c`). Shells and
+/// editors ask at start-up — fish waits for an answer — and lay out by it.
+pub fn reply_to(cursor: (u16, u16), i1: Option<u8>, params: &[&[u16]], c: char) -> Option<Vec<u8>> {
+    let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+    match (i1, c, first) {
+        (None, 'n', 6) => Some(format!("\x1b[{};{}R", cursor.0 + 1, cursor.1 + 1).into_bytes()),
+        (None, 'n', 5) => Some(b"\x1b[0n".to_vec()),
+        // A VT220 with colour: what most terminals say about themselves.
+        (None, 'c', 0) => Some(b"\x1b[?62;22c".to_vec()),
+        (Some(b'>'), 'c', 0) => Some(b"\x1b[>1;10;0c".to_vec()),
+        _ => None,
     }
+}
 
-    /// Scroll the view up (into history) by `n` lines.
-    pub fn scroll_up(&mut self, n: usize) {
-        self.scroll = (self.scroll + n).min(self.scrollback.len());
+fn color(c: vt100::Color) -> Option<Rgb> {
+    match c {
+        vt100::Color::Default => None,
+        vt100::Color::Idx(n) => Some(xterm256(n)),
+        vt100::Color::Rgb(r, g, b) => Some((r, g, b)),
     }
+}
 
-    /// Scroll the view down (towards the live bottom) by `n` lines.
-    pub fn scroll_down(&mut self, n: usize) {
-        self.scroll = self.scroll.saturating_sub(n);
-    }
-
-    pub fn scroll_to_bottom(&mut self) {
-        self.scroll = 0;
-    }
-
-    pub fn resize(&mut self, rows: usize, cols: usize) {
-        self.grid.resize(rows, vec![Cell::BLANK; cols]);
-        for row in &mut self.grid {
-            row.resize(cols, Cell::BLANK);
-        }
-        self.rows = rows;
-        self.cols = cols;
-        self.cy = self.cy.min(rows.saturating_sub(1));
-        self.cx = self.cx.min(cols.saturating_sub(1));
-        self.scroll = self.scroll.min(self.scrollback.len());
-    }
-
-    /// The `rows` visible lines (respecting the scroll position), each as a
-    /// list of coloured runs. Trailing blank cells are dropped unless they
-    /// carry a background colour.
-    pub fn runs(&self) -> Vec<Vec<Run>> {
-        let s = self.scrollback.len();
-        // Window of `rows` lines ending `scroll` lines above the live bottom.
-        let start = (s + self.rows).saturating_sub(self.rows + self.scroll);
-        (0..self.rows)
-            .map(|vr| {
-                let idx = start + vr;
-                let row = if idx < s {
-                    &self.scrollback[idx]
-                } else {
-                    &self.grid[idx - s]
+/// The visible lines (respecting the scrollback position), each as coloured
+/// runs. Trailing blank cells are dropped unless they carry a background
+/// colour. An inverse cell swaps its colours, taking `defaults` (fg, bg) for
+/// the ones it doesn't have.
+fn screen_runs(screen: &vt100::Screen, defaults: (Rgb, Rgb)) -> Vec<Vec<Run>> {
+    let (rows, cols) = screen.size();
+    (0..rows.get())
+        .map(|r| {
+            let mut cells: Vec<(&str, Option<Rgb>, Option<Rgb>)> = Vec::new();
+            for c in 0..cols.get() {
+                let Some(cell) = screen.cell(r, c) else {
+                    break;
                 };
-                line_runs(row)
-            })
-            .collect()
-    }
-
-    /// Cursor position in *visible* coordinates, or `None` when scrolled away.
-    pub fn visible_cursor(&self) -> Option<(usize, usize)> {
-        let row = self.cy + self.scroll;
-        if row < self.rows {
-            Some((row, self.cx))
-        } else {
-            None
-        }
-    }
-
-    fn newline(&mut self) {
-        if self.cy + 1 >= self.rows {
-            // The top line scrolls off into the scrollback buffer.
-            let line = self.grid.remove(0);
-            self.scrollback.push_back(line);
-            while self.scrollback.len() > SCROLLBACK_MAX {
-                self.scrollback.pop_front();
-            }
-            self.grid.push(vec![Cell::BLANK; self.cols]);
-            // If the user is scrolled up, keep the view anchored on the same
-            // lines as new output arrives below.
-            if self.scroll > 0 {
-                self.scroll = (self.scroll + 1).min(self.scrollback.len());
-            }
-        } else {
-            self.cy += 1;
-        }
-    }
-
-    fn put(&mut self, c: char) {
-        if self.cx >= self.cols {
-            self.cx = 0;
-            self.newline();
-        }
-        let fg = self.fg;
-        let bg = self.bg;
-        if let Some(row) = self.grid.get_mut(self.cy) {
-            if let Some(cell) = row.get_mut(self.cx) {
-                *cell = Cell { ch: c, fg, bg };
-            }
-        }
-        self.cx += 1;
-    }
-
-    fn erase_in_display(&mut self, mode: u16) {
-        match mode {
-            0 => {
-                if let Some(row) = self.grid.get_mut(self.cy) {
-                    for c in row.iter_mut().skip(self.cx) {
-                        *c = Cell::BLANK;
-                    }
+                if cell.is_wide_continuation() {
+                    continue;
                 }
-                for row in self.grid.iter_mut().skip(self.cy + 1) {
-                    row.iter_mut().for_each(|c| *c = Cell::BLANK);
+                let text = if cell.has_contents() {
+                    cell.contents()
+                } else {
+                    " "
+                };
+                let (mut fg, mut bg) = (color(cell.fgcolor()), color(cell.bgcolor()));
+                if cell.inverse() {
+                    let (f, b) = (fg.unwrap_or(defaults.0), bg.unwrap_or(defaults.1));
+                    fg = Some(b);
+                    bg = Some(f);
+                }
+                cells.push((text, fg, bg));
+            }
+            let last = cells
+                .iter()
+                .rposition(|(t, _, bg)| *t != " " || bg.is_some())
+                .map_or(0, |i| i + 1);
+            let mut runs: Vec<Run> = Vec::new();
+            for (text, fg, bg) in &cells[..last] {
+                match runs.last_mut() {
+                    Some((s, f, b)) if f == fg && b == bg => s.push_str(text),
+                    _ => runs.push((text.to_string(), *fg, *bg)),
                 }
             }
-            1 => {
-                for row in self.grid.iter_mut().take(self.cy) {
-                    row.iter_mut().for_each(|c| *c = Cell::BLANK);
-                }
-                if let Some(row) = self.grid.get_mut(self.cy) {
-                    for c in row.iter_mut().take(self.cx + 1) {
-                        *c = Cell::BLANK;
-                    }
-                }
-            }
-            _ => {
-                for row in &mut self.grid {
-                    row.iter_mut().for_each(|c| *c = Cell::BLANK);
-                }
-                self.cx = 0;
-                self.cy = 0;
-            }
-        }
-    }
-
-    fn erase_in_line(&mut self, mode: u16) {
-        let Some(row) = self.grid.get_mut(self.cy) else {
-            return;
-        };
-        match mode {
-            0 => row.iter_mut().skip(self.cx).for_each(|c| *c = Cell::BLANK),
-            1 => row
-                .iter_mut()
-                .take(self.cx + 1)
-                .for_each(|c| *c = Cell::BLANK),
-            _ => row.iter_mut().for_each(|c| *c = Cell::BLANK),
-        }
-    }
-
-    fn sgr(&mut self, params: &Params) {
-        let codes: Vec<u16> = params
-            .iter()
-            .map(|p| p.first().copied().unwrap_or(0))
-            .collect();
-        if codes.is_empty() {
-            self.fg = None;
-            self.bg = None;
-            return;
-        }
-        let mut i = 0;
-        while i < codes.len() {
-            match codes[i] {
-                0 => {
-                    self.fg = None;
-                    self.bg = None;
-                }
-                39 => self.fg = None,
-                49 => self.bg = None,
-                30..=37 => self.fg = Some(ansi16(codes[i] - 30)),
-                90..=97 => self.fg = Some(ansi16_bright(codes[i] - 90)),
-                40..=47 => self.bg = Some(ansi16(codes[i] - 40)),
-                100..=107 => self.bg = Some(ansi16_bright(codes[i] - 100)),
-                38 | 48 => {
-                    let is_fg = codes[i] == 38;
-                    match codes.get(i + 1) {
-                        Some(5) => {
-                            if let Some(&n) = codes.get(i + 2) {
-                                let c = xterm256(n as u8);
-                                if is_fg {
-                                    self.fg = Some(c);
-                                } else {
-                                    self.bg = Some(c);
-                                }
-                            }
-                            i += 2;
-                        }
-                        Some(2) => {
-                            if let (Some(&r), Some(&g), Some(&b)) =
-                                (codes.get(i + 2), codes.get(i + 3), codes.get(i + 4))
-                            {
-                                let c = (r as u8, g as u8, b as u8);
-                                if is_fg {
-                                    self.fg = Some(c);
-                                } else {
-                                    self.bg = Some(c);
-                                }
-                            }
-                            i += 4;
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-    }
+            runs
+        })
+        .collect()
 }
 
-impl Perform for Screen {
-    fn print(&mut self, c: char) {
-        self.put(c);
+/// The cursor in visible coordinates: `None` when hidden by the program or
+/// scrolled out of view.
+fn visible_cursor(screen: &vt100::Screen) -> Option<(usize, usize)> {
+    if screen.hide_cursor() {
+        return None;
     }
+    let (row, col) = screen.cursor_position();
+    let (rows, _) = screen.size();
+    let row = row as usize + screen.scrollback();
+    (row < rows.get() as usize).then_some((row, col as usize))
+}
 
-    fn execute(&mut self, byte: u8) {
-        match byte {
-            b'\n' => self.newline(),
-            b'\r' => self.cx = 0,
-            0x08 => self.cx = self.cx.saturating_sub(1),
-            b'\t' => self.cx = ((self.cx / 8) + 1) * 8,
-            _ => {}
-        }
-    }
-
-    fn csi_dispatch(&mut self, params: &Params, inter: &[u8], _ignore: bool, action: char) {
-        let first = params.iter().next().and_then(|p| p.first().copied());
-        // Private modes (`CSI ? n h` / `l`): bracketed paste is the one that
-        // changes what is sent.
-        if inter == b"?" {
-            if matches!(action, 'h' | 'l') && params.iter().any(|p| p.first() == Some(&2004)) {
-                self.bracketed_paste = action == 'h';
-            }
-            return;
-        }
-        let n = first.unwrap_or(0).max(1) as usize;
-        match action {
-            'm' => self.sgr(params),
-            'A' => self.cy = self.cy.saturating_sub(n),
-            'B' => self.cy = (self.cy + n).min(self.rows.saturating_sub(1)),
-            'C' => self.cx = (self.cx + n).min(self.cols.saturating_sub(1)),
-            'D' => self.cx = self.cx.saturating_sub(n),
-            'G' => self.cx = n.saturating_sub(1).min(self.cols.saturating_sub(1)),
-            'd' => self.cy = n.saturating_sub(1).min(self.rows.saturating_sub(1)),
-            'H' | 'f' => {
-                let mut it = params.iter();
-                let row = it
-                    .next()
-                    .and_then(|p| p.first().copied())
-                    .unwrap_or(1)
-                    .max(1) as usize;
-                let col = it
-                    .next()
-                    .and_then(|p| p.first().copied())
-                    .unwrap_or(1)
-                    .max(1) as usize;
-                self.cy = (row - 1).min(self.rows.saturating_sub(1));
-                self.cx = (col - 1).min(self.cols.saturating_sub(1));
-            }
-            'J' => self.erase_in_display(first.unwrap_or(0)),
-            'K' => self.erase_in_line(first.unwrap_or(0)),
-            _ => {}
-        }
-    }
+fn size(rows: usize, cols: usize) -> (NonZeroU16, NonZeroU16) {
+    let n =
+        |v: usize| NonZeroU16::new(v.clamp(1, u16::MAX as usize) as u16).unwrap_or(NonZeroU16::MIN);
+    (n(rows), n(cols))
 }
 
 /// What a paste of `text` sends: line breaks as `\r`, as the Enter key
@@ -366,14 +155,15 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
-/// A live terminal session.
+/// A live terminal session. Dropping it ends the program in it: the process
+/// group is hung up, and reaped off the calling thread, so no zombie stays.
 pub struct Terminal {
     /// Set by the reader thread when the PTY closes (the process exited).
     exited: Arc<std::sync::atomic::AtomicBool>,
-    _master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
-    _child: Box<dyn Child + Send + Sync>,
-    screen: Arc<Mutex<Screen>>,
+    master: Box<dyn MasterPty + Send>,
+    writer: SharedWriter,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    parser: Arc<Mutex<vt100::Parser<Replies>>>,
 }
 
 impl Terminal {
@@ -437,26 +227,41 @@ impl Terminal {
             .context("openpty")?;
 
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
         let child = pair.slave.spawn_command(cmd).context("spawn command")?;
+        // The child has its own copy; ours would keep the PTY open after it
+        // exits, and the reader would never see the end.
+        drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader().context("clone reader")?;
-        let writer = pair.master.take_writer().context("take writer")?;
-        let screen = Arc::new(Mutex::new(Screen::new(rows, cols)));
+        let writer: SharedWriter = Arc::new(Mutex::new(
+            pair.master.take_writer().context("take writer")?,
+        ));
+        let (r, c) = size(rows, cols);
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
+            r,
+            c,
+            SCROLLBACK_MAX,
+            Replies {
+                writer: writer.clone(),
+            },
+        )));
         let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         {
-            let screen = screen.clone();
+            let parser = parser.clone();
             let exited = exited.clone();
             thread::spawn(move || {
-                let mut parser = Parser::new();
                 let mut buf = [0u8; 8192];
                 loop {
                     match reader.read(&mut buf) {
                         // EOF (or EIO on macOS) once the shell has exited.
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            if let Ok(mut s) = screen.lock() {
-                                parser.advance(&mut *s, &buf[..n]);
+                            if let Ok(mut p) = parser.lock() {
+                                // New output while scrolled up keeps the view
+                                // where it was; vt100 holds the offset.
+                                p.process(&buf[..n]);
                             }
                             on_update();
                         }
@@ -469,10 +274,10 @@ impl Terminal {
         }
 
         Ok(Self {
-            _master: pair.master,
+            master: pair.master,
             writer,
-            _child: child,
-            screen,
+            child: Some(child),
+            parser,
             exited,
         })
     }
@@ -485,8 +290,14 @@ impl Terminal {
 
     /// Send bytes to the shell (keyboard input).
     pub fn write(&mut self, bytes: &[u8]) {
-        let _ = self.writer.write_all(bytes);
-        let _ = self.writer.flush();
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = w.write_all(bytes);
+            let _ = w.flush();
+        }
+    }
+
+    fn with_screen<R>(&self, f: impl FnOnce(&vt100::Screen) -> R) -> Option<R> {
+        self.parser.lock().ok().map(|p| f(p.screen()))
     }
 
     /// Send pasted `text` to the shell: as typed text, its line breaks as
@@ -494,12 +305,23 @@ impl Terminal {
     /// asked for them, so a pasted block lands at the prompt instead of
     /// running line by line.
     pub fn paste(&mut self, text: &str) {
-        let bracketed = self
-            .screen
-            .lock()
-            .map(|s| s.bracketed_paste)
-            .unwrap_or(false);
+        let bracketed = self.with_screen(|s| s.bracketed_paste()).unwrap_or(false);
         self.write(&paste_bytes(text, bracketed));
+    }
+
+    /// Whether the program asked for application cursor keys (`CSI ? 1 h`):
+    /// the arrows, Home and End are then sent as `ESC O x`. `vim` and `less`
+    /// do; a shell doesn't.
+    pub fn application_cursor(&self) -> bool {
+        self.with_screen(|s| s.application_cursor())
+            .unwrap_or(false)
+    }
+
+    /// Whether a full-screen program has the alternate screen up (`less`,
+    /// `vim`, `htop`): there is no scrollback to scroll, and the wheel is
+    /// better sent as arrow keys.
+    pub fn alternate_screen(&self) -> bool {
+        self.with_screen(|s| s.alternate_screen()).unwrap_or(false)
     }
 
     /// The text on screen, a line each, without trailing blanks.
@@ -521,42 +343,101 @@ impl Terminal {
 
     /// Current screen as per-line coloured runs.
     pub fn snapshot_runs(&self) -> Vec<Vec<Run>> {
-        self.screen.lock().map(|s| s.runs()).unwrap_or_default()
+        self.snapshot_runs_with(DEFAULT_COLORS)
+    }
+
+    /// [`Self::snapshot_runs`], with the panel's own text and background
+    /// colours for inverse video.
+    pub fn snapshot_runs_with(&self, defaults: (Rgb, Rgb)) -> Vec<Vec<Run>> {
+        self.with_screen(|s| screen_runs(s, defaults))
+            .unwrap_or_default()
     }
 
     /// Current cursor position `(row, col)` in visible coordinates, or `None`
-    /// when the view is scrolled away from the cursor.
+    /// when the program hides it or the view is scrolled away from it.
     pub fn cursor(&self) -> Option<(usize, usize)> {
-        self.screen.lock().ok().and_then(|s| s.visible_cursor())
+        self.with_screen(visible_cursor).flatten()
     }
 
     /// Scroll the view into / out of the scrollback history.
     pub fn scroll_up(&self, n: usize) {
-        if let Ok(mut s) = self.screen.lock() {
-            s.scroll_up(n);
+        if let Ok(mut p) = self.parser.lock() {
+            let at = p.screen().scrollback();
+            p.screen_mut().set_scrollback(at.saturating_add(n));
         }
     }
     pub fn scroll_down(&self, n: usize) {
-        if let Ok(mut s) = self.screen.lock() {
-            s.scroll_down(n);
+        if let Ok(mut p) = self.parser.lock() {
+            let at = p.screen().scrollback();
+            p.screen_mut().set_scrollback(at.saturating_sub(n));
         }
     }
     pub fn scroll_to_bottom(&self) {
-        if let Ok(mut s) = self.screen.lock() {
-            s.scroll_to_bottom();
+        if let Ok(mut p) = self.parser.lock() {
+            p.screen_mut().set_scrollback(0);
         }
     }
 
+    /// The size the screen has now, `(rows, cols)`.
+    pub fn size(&self) -> (usize, usize) {
+        self.with_screen(|s| {
+            let (r, c) = s.size();
+            (r.get() as usize, c.get() as usize)
+        })
+        .unwrap_or((0, 0))
+    }
+
+    /// Resize the PTY and the screen. Getting shorter pushes the lines above
+    /// the cursor into the scrollback (the prompt stays in view); getting
+    /// taller brings them back. A size it already has changes nothing.
     pub fn resize(&self, rows: usize, cols: usize) {
-        let _ = self._master.resize(PtySize {
+        if self.size() == (rows, cols) {
+            return;
+        }
+        let _ = self.master.resize(PtySize {
             rows: rows as u16,
             cols: cols as u16,
             pixel_width: 0,
             pixel_height: 0,
         });
-        if let Ok(mut s) = self.screen.lock() {
-            s.resize(rows, cols);
+        if let Ok(mut p) = self.parser.lock() {
+            let (r, c) = size(rows, cols);
+            p.set_size(r, c);
         }
+    }
+}
+
+impl Drop for Terminal {
+    /// End the program and reap it: hang up (what closing a terminal window
+    /// does), and wait for it on a thread of its own — a program that
+    /// ignores the hang-up is killed after a moment.
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = child.process_id() {
+            // The whole job: the shell, and what it is running in front.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGHUP);
+                libc::kill(pid as i32, libc::SIGHUP);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = child.kill();
+        thread::spawn(move || {
+            for _ in 0..20 {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
     }
 }
 
@@ -614,55 +495,98 @@ fn xterm256(n: u8) -> (u8, u8, u8) {
 }
 
 #[cfg(test)]
-mod scroll_tests {
+mod tests {
     use super::*;
-    use vte::Parser;
 
-    fn feed(s: &mut Screen, p: &mut Parser, bytes: &[u8]) {
-        p.advance(s, bytes);
+    fn screen(rows: u16, cols: u16) -> vt100::Parser {
+        vt100::Parser::new(
+            NonZeroU16::new(rows).unwrap(),
+            NonZeroU16::new(cols).unwrap(),
+            100,
+        )
+    }
+
+    fn text(p: &vt100::Parser) -> Vec<String> {
+        screen_runs(p.screen(), DEFAULT_COLORS)
+            .iter()
+            .map(|l| l.iter().map(|(t, _, _)| t.as_str()).collect())
+            .collect()
     }
 
     #[test]
     fn scrollback_and_bg() {
-        let mut s = Screen::new(3, 10);
-        let mut p = Parser::new();
-        // 6 lines -> 3 scroll off into scrollback.
+        let mut p = screen(3, 10);
         for i in 0..6 {
-            feed(&mut s, &mut p, format!("line{i}\r\n").as_bytes());
+            p.process(format!("line{i}\r\n").as_bytes());
         }
-        assert!(s.scrollback.len() >= 3, "scrollback={}", s.scrollback.len());
-        // Scroll up reveals older lines.
-        s.scroll_up(2);
-        let runs = s.runs();
-        assert_eq!(runs.len(), 3);
-        // Background colour parsing (red bg = SGR 41).
-        let mut s2 = Screen::new(2, 10);
-        let mut p2 = Parser::new();
-        feed(&mut s2, &mut p2, b"\x1b[41mX\x1b[0m");
-        let r = s2.runs();
-        assert!(
-            r[0].iter().any(|(_, _, bg)| bg.is_some()),
-            "no bg run: {:?}",
-            r[0]
+        assert!(p.screen().scrollback_len() >= 3);
+        p.screen_mut().set_scrollback(2);
+        assert_eq!(text(&p), ["line2", "line3", "line4"]);
+        let mut p2 = screen(2, 10);
+        p2.process(b"\x1b[41mX\x1b[0m");
+        let r = screen_runs(p2.screen(), DEFAULT_COLORS);
+        assert!(r[0].iter().any(|(_, _, bg)| bg.is_some()), "{:?}", r[0]);
+    }
+
+    /// `less` and `vim` draw on the alternate screen; leaving it brings the
+    /// shell's screen back as it was, and nothing they drew is in the
+    /// scrollback.
+    #[test]
+    fn the_alternate_screen_leaves_the_shell_as_it_was() {
+        let mut p = screen(3, 20);
+        p.process(b"$ less file\r\n");
+        p.process(b"\x1b[?1049h\x1b[H\x1b[2Jpage one\r\npage two\r\n(END)");
+        assert_eq!(text(&p), ["page one", "page two", "(END)"]);
+        p.process(b"\x1b[?1049l");
+        assert_eq!(text(&p), ["$ less file", "", ""]);
+        assert_eq!(p.screen().scrollback_len(), 0);
+    }
+
+    /// Getting shorter keeps the prompt: the top goes into the scrollback.
+    #[test]
+    fn shrinking_keeps_the_prompt_and_growing_brings_lines_back() {
+        let mut p = screen(4, 20);
+        p.process(b"one\r\ntwo\r\nthree\r\n$ ");
+        let (r, c) = size(2, 20);
+        p.set_size(r, c);
+        assert_eq!(text(&p), ["three", "$"]);
+        let (r, c) = size(4, 20);
+        p.set_size(r, c);
+        assert_eq!(text(&p), ["one", "two", "three", "$"]);
+    }
+
+    #[test]
+    fn inverse_video_swaps_in_the_default_colours() {
+        let mut p = screen(1, 10);
+        p.process(b"\x1b[7m:\x1b[0m");
+        let r = screen_runs(p.screen(), DEFAULT_COLORS);
+        assert_eq!(
+            r[0][0],
+            (
+                ":".to_string(),
+                Some(DEFAULT_COLORS.1),
+                Some(DEFAULT_COLORS.0)
+            )
         );
     }
 
     #[test]
-    fn bracketed_paste_follows_the_program() {
-        let mut s = Screen::new(2, 10);
-        let mut p = Parser::new();
-        assert!(!s.bracketed_paste);
-        feed(&mut s, &mut p, b"\x1b[?2004h");
-        assert!(s.bracketed_paste);
-        // Other private modes leave it be, and draw nothing.
-        feed(&mut s, &mut p, b"\x1b[?25l\x1b[?1h");
-        assert!(s.bracketed_paste);
-        feed(&mut s, &mut p, b"\x1b[?2004l");
-        assert!(!s.bracketed_paste);
-        assert!(s
-            .runs()
-            .iter()
-            .all(|l| l.iter().all(|(t, _, _)| t.trim().is_empty())));
+    fn modes_follow_the_program() {
+        let mut p = screen(2, 10);
+        assert!(!p.screen().bracketed_paste() && !p.screen().application_cursor());
+        p.process(b"\x1b[?2004h\x1b[?1h");
+        assert!(p.screen().bracketed_paste() && p.screen().application_cursor());
+        p.process(b"\x1b[?25l");
+        assert_eq!(visible_cursor(p.screen()), None);
+    }
+
+    #[test]
+    fn queries_are_answered() {
+        assert_eq!(reply_to((4, 9), None, &[&[6]], 'n').unwrap(), b"\x1b[5;10R");
+        assert_eq!(reply_to((0, 0), None, &[&[5]], 'n').unwrap(), b"\x1b[0n");
+        assert!(reply_to((0, 0), None, &[], 'c').is_some());
+        assert!(reply_to((0, 0), Some(b'>'), &[], 'c').is_some());
+        assert_eq!(reply_to((0, 0), None, &[&[3]], 'n'), None);
     }
 
     #[test]
@@ -674,13 +598,23 @@ mod scroll_tests {
         );
     }
 
+    fn wait_for(f: impl Fn() -> bool) -> bool {
+        for _ in 0..100 {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
     #[test]
     fn has_exited_flips_when_the_shell_leaves() {
-        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let t2 = ticks.clone();
         let mut term = Terminal::spawn(
             "/bin/sh",
-            std::path::Path::new("/"),
+            Path::new("/"),
             &[],
             24,
             80,
@@ -691,16 +625,45 @@ mod scroll_tests {
         .expect("a shell in a pty");
         assert!(!term.has_exited());
         term.write(b"exit\n");
-        let mut exited = false;
-        for _ in 0..100 {
-            if term.has_exited() {
-                exited = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(exited, "the pty reached EOF after `exit`");
-        // The owner was ticked at least once after the exit.
+        assert!(
+            wait_for(|| term.has_exited()),
+            "the pty reached EOF after `exit`"
+        );
         assert!(ticks.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    /// Closing a terminal ends what runs in it and leaves no zombie.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_terminal_ends_and_reaps_its_shell() {
+        let term = Terminal::spawn("/bin/sh", Path::new("/"), &[], 24, 80, Box::new(|| {}))
+            .expect("a shell in a pty");
+        let pid = term
+            .child
+            .as_ref()
+            .and_then(|c| c.process_id())
+            .expect("a pid") as i32;
+        drop(term);
+        // Gone and reaped: `kill 0` fails once the pid is no longer ours.
+        assert!(
+            wait_for(|| unsafe { libc::kill(pid, 0) } != 0),
+            "the shell {pid} is still there after the terminal closed"
+        );
+    }
+
+    /// A shell asking where the cursor is gets an answer through the PTY.
+    #[cfg(unix)]
+    #[test]
+    fn a_cursor_query_is_answered_through_the_pty() {
+        let mut term = Terminal::spawn("/bin/sh", Path::new("/"), &[], 24, 80, Box::new(|| {}))
+            .expect("a shell in a pty");
+        // Ask, then read the answer back as typed input and show it.
+        term.write(b"stty -echo raw; printf '\\033[6n'; dd bs=1 count=4 2>/dev/null | od -c | head -1; stty sane\n");
+        // `od -c` shows the answer's start, `ESC [ <row> ;`.
+        assert!(
+            wait_for(|| term.screen_text().contains("033   [")),
+            "no answer: {}",
+            term.screen_text()
+        );
     }
 }

@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The diff view no longer runs `git` on every keystroke.** It read HEAD's
+  copy of the file with a `git show` on the UI thread each time the text
+  changed; it now uses the copy the editor already keeps.
+- **Merge conflicts have a list of their own** in Source Control, marked `!`,
+  with **+** to mark one resolved. They showed up twice, in both Staged and
+  Changes, with the same `U` as an untracked file, and Discard on them failed.
+- **Discarding an untracked file works**: it moves the file to the Trash,
+  after asking. `git checkout` has nothing to restore it from, so it always
+  failed.
+- **The branch menu works on a detached HEAD.** It listed `(HEAD detached at
+  …)` as a branch, which couldn't be checked out.
+- **Snapshots of large databases** stream to disk instead of being held in
+  memory first, and a failed dump leaves no half snapshot behind.
+- **A restore that reports many errors no longer hangs.** `mysql`/`psql`
+  stopped reading the dump once their error output filled up, while `e`
+  waited for them to read it.
+- **The console reads SQL the way the connected database does.** A
+  PostgreSQL function body in `$$ … $$` is one statement, JSONB's `#>` and
+  `#>>` are operators instead of comments, and `\` is an ordinary character in
+  PostgreSQL and SQLite strings — each of which split statements in the wrong
+  place or found `:params` that weren't there. MySQL keeps `#` comments and
+  `\'` in strings.
+- **Binary values are shown and written back as their bytes.** A
+  `BINARY(16)` UUID or a SQLite blob shows as `\x0123…`. Editing a row keyed
+  by one now reaches that row, and Undo can put such a row back. A value over
+  64 bytes shows its size and a hash of its content, so the conflict check
+  still notices when it changes. Before, every 16-byte blob read as
+  `<16 bytes>`, and MySQL binary values were mangled into text.
+- **Fractional seconds are kept** in MySQL `DATETIME(6)` and `TIME(6)`
+  values, so a row keyed by one is found and a change within the second is
+  noticed.
+- **The result grid builds only the rows in view.** A page of a thousand rows
+  was twenty thousand cells, all of them laid out and restyled on every
+  click. A JOIN with two columns of one name (`id`) shows both headers.
+- **Move Class rewrites only what names the class.** Renaming a class in the
+  move used to rename `$Order`, `$this->Order` and `'Order'` in strings too.
+  Strings are now left alone, as the docs promised. A group import
+  (`use App\Models\{Order, User}`) is split. Files that import the class
+  follow a rename by its short name. Classes in its old namespace that used
+  it without an import get one, and so does the moved class for the
+  neighbours it used.
+- **Evaluate says what it rolls back**: "database writes rolled back", not
+  "writes". The docs list what it can't stop: MySQL DDL and `TRUNCATE`, an
+  explicit `DB::commit()`, cache and Redis writes, immediate broadcasts, and
+  HTTP sent without Laravel's client.
+
 ## [0.33.0] - 2026-12-07
 
 ### Fixed

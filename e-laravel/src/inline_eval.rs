@@ -10,7 +10,9 @@
 //! `$order->ship()` sends nothing. Files written through `Storage` go to a
 //! scratch copy the run reads back from and then removes; the real files are
 //! read but never changed. (Files written with plain PHP — `file_put_contents`
-//! — are beyond its reach.)
+//! — are beyond its reach, as are MySQL DDL and `TRUNCATE`, which commit as
+//! they run, an explicit `DB::commit()`, cache and Redis writes, broadcasts,
+//! and HTTP sent with Guzzle, cURL or an SDK rather than Laravel's client.)
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -73,7 +75,7 @@ impl Evaluated {
             }
         }
         out.push_str(&format!(
-            "\n{} · writes rolled back, mail, notifications and queued jobs faked\n",
+            "\n{} · database writes rolled back; mail, notifications and queued jobs faked\n",
             ms_text(self.ms)
         ));
         out

@@ -112,20 +112,140 @@ pub fn class_of(fqn: &str) -> &str {
 
 /// Is this byte part of a PHP identifier or namespace separator?
 fn is_name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'\\'
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'\\' || b >= 0x80
+}
+
+/// What a stretch of a PHP file is, where it isn't code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Region {
+    /// A `'…'`, `"…"` or `` `…` `` string, a heredoc or a nowdoc.
+    Str,
+    /// A `//`, `#` or `/* … */` comment — docblocks among them.
+    Comment,
+    /// Outside `<?php … ?>`: a template's HTML, or a Blade file.
+    Html,
+}
+
+/// The parts of `text` that aren't PHP code, in order. A file that doesn't
+/// open with `<?php` starts as HTML — a view, a Blade template.
+fn regions(text: &str) -> Vec<(Region, std::ops::Range<usize>)> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut out = Vec::new();
+    let at = |i: usize, s: &str| b[i..].starts_with(s.as_bytes());
+    let mut i = 0;
+    // Outside PHP until `<?php` / `<?=`.
+    let html = |i: usize, out: &mut Vec<(Region, std::ops::Range<usize>)>| -> usize {
+        let open = text[i..]
+            .find("<?php")
+            .map(|k| (k, 5))
+            .into_iter()
+            .chain(text[i..].find("<?=").map(|k| (k, 3)))
+            .min();
+        match open {
+            Some((k, len)) => {
+                if k > 0 {
+                    out.push((Region::Html, i..i + k));
+                }
+                i + k + len
+            }
+            None => {
+                if i < text.len() {
+                    out.push((Region::Html, i..text.len()));
+                }
+                text.len()
+            }
+        }
+    };
+    i = html(i, &mut out);
+    while i < n {
+        let c = b[i];
+        if c == b'\'' || c == b'"' || c == b'`' {
+            let start = i;
+            i += 1;
+            while i < n && b[i] != c {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i = (i + 1).min(n);
+            out.push((Region::Str, start..i));
+        } else if at(i, "//") || (c == b'#' && !at(i, "#[")) {
+            let start = i;
+            while i < n && b[i] != b'\n' && !at(i, "?>") {
+                i += 1;
+            }
+            out.push((Region::Comment, start..i));
+        } else if at(i, "/*") {
+            let start = i;
+            i = text[i + 2..].find("*/").map(|k| i + 2 + k + 2).unwrap_or(n);
+            out.push((Region::Comment, start..i));
+        } else if at(i, "<<<") {
+            // Heredoc `<<<EOT` / `<<<"EOT"`, nowdoc `<<<'EOT'`: up to a line
+            // that starts (after indentation) with the label.
+            let start = i;
+            let mut j = i + 3;
+            while j < n && (b[j] == b' ' || b[j] == b'\t') {
+                j += 1;
+            }
+            if j < n && (b[j] == b'\'' || b[j] == b'"') {
+                j += 1;
+            }
+            let l0 = j;
+            while j < n && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                j += 1;
+            }
+            let label = &text[l0..j];
+            if label.is_empty() {
+                i += 3;
+                continue;
+            }
+            let mut end = n;
+            let mut line = text[j..].find('\n').map(|k| j + k + 1).unwrap_or(n);
+            while line < n {
+                let rest = text[line..].trim_start_matches([' ', '\t']);
+                if rest.starts_with(label)
+                    && !rest[label.len()..]
+                        .bytes()
+                        .next()
+                        .is_some_and(|x| x.is_ascii_alphanumeric() || x == b'_')
+                {
+                    end = n - rest.len() + label.len();
+                    break;
+                }
+                line = text[line..].find('\n').map(|k| line + k + 1).unwrap_or(n);
+            }
+            out.push((Region::Str, start..end));
+            i = end;
+        } else if at(i, "?>") {
+            i = html(i + 2, &mut out);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The region byte `at` is in, if it isn't code.
+fn region_at(regions: &[(Region, std::ops::Range<usize>)], at: usize) -> Option<Region> {
+    let k = regions.partition_point(|(_, r)| r.end <= at);
+    regions
+        .get(k)
+        .filter(|(_, r)| r.start <= at)
+        .map(|(kind, _)| *kind)
 }
 
 /// Byte ranges where `fqn` appears as a whole name.
 ///
 /// Whole-name matching is what keeps this from rewriting `App\Models\OrderItem`
 /// while moving `App\Models\Order`, and from touching the string
-/// `"App\Models\Order"` in a config array — the latter is a judgement call, but
-/// rewriting a string silently is the worse mistake.
+/// `'App\Models\Order'` in a config array — the latter is a judgement call, but
+/// rewriting a string silently is the worse mistake. Docblocks (`@var
+/// \App\Models\Order`) and Blade templates count: they name the class.
 pub fn references_in(text: &str, fqn: &str) -> Vec<(usize, usize)> {
     let needle = fqn.trim_start_matches('\\');
     if needle.is_empty() {
         return Vec::new();
     }
+    let regions = regions(text);
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut from = 0;
@@ -134,6 +254,9 @@ pub fn references_in(text: &str, fqn: &str) -> Vec<(usize, usize)> {
         let end = start + needle.len();
         from = end;
 
+        if region_at(&regions, start) == Some(Region::Str) {
+            continue;
+        }
         // A leading `\` is part of the reference and should be replaced with it.
         let before_ok = start == 0 || !is_name_byte(bytes[start - 1]) || bytes[start - 1] == b'\\';
         let after_ok = end >= bytes.len() || !is_name_byte(bytes[end]);
@@ -156,6 +279,162 @@ pub fn references_in(text: &str, fqn: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// Where the short name `name` stands for a class in `text`: a whole token
+/// in code or a comment, not a variable (`$Order`), a property or method
+/// (`->Order`, `?->Order`, `function Order`), a constant (`::Order`), part
+/// of a qualified name (`Foo\Order`), or in a string or HTML.
+fn short_refs(text: &str, name: &str) -> Vec<std::ops::Range<usize>> {
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let regions = regions(text);
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = text[from..].find(name) {
+        let s = from + rel;
+        let e = s + name.len();
+        from = e;
+        if s > 0 && (is_name_byte(b[s - 1]) || b[s - 1] == b'$') {
+            continue;
+        }
+        if e < b.len() && is_name_byte(b[e]) {
+            continue;
+        }
+        if matches!(region_at(&regions, s), Some(Region::Str | Region::Html)) {
+            continue;
+        }
+        let before = text[..s].trim_end();
+        if before.ends_with("->") || before.ends_with("::") || before.ends_with("function") {
+            continue;
+        }
+        out.push(s..e);
+    }
+    out
+}
+
+/// Replace each range of `text` with `with`.
+fn splice(text: &str, ranges: &[std::ops::Range<usize>], with: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for r in ranges {
+        out.push_str(&text[last..r.start]);
+        out.push_str(with);
+        last = r.end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// The `namespace` a PHP file declares, if any.
+fn declared_namespace(text: &str) -> Option<&str> {
+    let regions = regions(text);
+    let mut from = 0;
+    while let Some(rel) = text[from..].find("namespace ") {
+        let s = from + rel;
+        from = s + 10;
+        let line_start = text[..s].rfind('\n').map(|k| k + 1).unwrap_or(0);
+        if !text[line_start..s].trim().is_empty() || region_at(&regions, s).is_some() {
+            continue;
+        }
+        let rest = &text[s + 10..];
+        let end = rest.find([';', '{', '\n'])?;
+        return Some(rest[..end].trim());
+    }
+    None
+}
+
+/// The short names `text`'s top-level `use` statements bring in, each with
+/// the class it stands for: `use A\B;` gives `B`, `use A\B as C;` gives
+/// `C`, `use A\{B, C as D};` gives `B` and `D`. Not `use function`, nor a
+/// trait's `use` inside a class (indented).
+fn imports(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for stmt in use_statements(text) {
+        let body = &text[stmt.clone()];
+        let body = body
+            .trim_start_matches("use")
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        if body.starts_with("function ") || body.starts_with("const ") {
+            continue;
+        }
+        let mut push = |fqn: &str| {
+            let fqn = fqn.trim().trim_start_matches('\\');
+            let (fqn, alias) = match fqn.split_once(" as ") {
+                Some((f, a)) => (f.trim(), a.trim()),
+                None => (fqn, class_of(fqn)),
+            };
+            if !fqn.is_empty() {
+                out.push((alias.to_string(), fqn.to_string()));
+            }
+        };
+        match body.split_once('{') {
+            Some((prefix, items)) => {
+                for item in items.trim_end_matches('}').split(',') {
+                    if !item.trim().is_empty() {
+                        push(&format!("{prefix}{}", item.trim()));
+                    }
+                }
+            }
+            None => body.split(',').for_each(&mut push),
+        }
+    }
+    out
+}
+
+/// The byte ranges of the top-level `use …;` statements (at the start of a
+/// line, unindented), `;` included.
+fn use_statements(text: &str) -> Vec<std::ops::Range<usize>> {
+    let regions = regions(text);
+    let mut out = Vec::new();
+    let mut line = 0;
+    while line < text.len() {
+        let next = text[line..]
+            .find('\n')
+            .map(|k| line + k + 1)
+            .unwrap_or(text.len());
+        if text[line..].starts_with("use ") && region_at(&regions, line).is_none() {
+            if let Some(end) = text[line..].find(';') {
+                out.push(line..line + end + 1);
+            }
+        }
+        line = next;
+    }
+    out
+}
+
+/// `text` with `use {fqn};` added to its imports: after the last top-level
+/// `use`, or else after the `namespace` line.
+fn add_import(text: &str, fqn: &str) -> String {
+    let line = format!("use {fqn};\n");
+    if let Some(last) = use_statements(text).last() {
+        let at = text[last.end..]
+            .find('\n')
+            .map(|k| last.end + k + 1)
+            .unwrap_or(text.len());
+        return format!("{}{line}{}", &text[..at], &text[at..]);
+    }
+    let regions = regions(text);
+    let mut from = 0;
+    while let Some(rel) = text[from..].find("namespace ") {
+        let s = from + rel;
+        from = s + 10;
+        if region_at(&regions, s).is_some() {
+            continue;
+        }
+        if let Some(semi) = text[s..].find(';') {
+            let at = text[s + semi..]
+                .find('\n')
+                .map(|k| s + semi + k + 1)
+                .unwrap_or(text.len());
+            return format!("{}\n{line}{}", &text[..at], &text[at..]);
+        }
+    }
+    text.to_string()
+}
+
 /// One file that has to change, with the text it will become.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rewrite {
@@ -165,76 +444,158 @@ pub struct Rewrite {
     pub hits: usize,
 }
 
-/// Rewrite every reference to `old_fqn` in `text` as `new_fqn`.
+/// Rewrite every reference to `old_fqn` in `text` as `new_fqn`: the
+/// fully-qualified ones, an import of it in a group `use A\{B, C}`, and —
+/// where the file names it by its short name, through a plain import or
+/// from the same namespace — that name when the move renames the class. A
+/// file in the class's old namespace gets an import of its new place.
 ///
 /// Returns `None` when nothing matched, so a caller can skip the file rather
 /// than write it back unchanged.
 pub fn rewrite_references(text: &str, old_fqn: &str, new_fqn: &str) -> Option<(String, usize)> {
-    let hits = references_in(text, old_fqn);
-    if hits.is_empty() {
-        return None;
-    }
+    let old = old_fqn.trim_start_matches('\\');
     let new = new_fqn.trim_start_matches('\\');
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    for (s, e) in &hits {
-        out.push_str(&text[last..*s]);
-        // Preserve a leading `\` if the original had one.
-        if text.as_bytes()[*s] == b'\\' {
-            out.push('\\');
+    let (old_cls, new_cls) = (class_of(old), class_of(new));
+    // How this file names the class by its short name, before any change.
+    let imported = imports(text);
+    let by_import = imported
+        .iter()
+        .find(|(_, fqn)| fqn == old)
+        .map(|(a, _)| a.clone());
+    let other_import = imported.iter().any(|(a, fqn)| a == old_cls && fqn != old);
+    let same_ns = declared_namespace(text) == Some(namespace_of(old)) && !other_import;
+    let mut hits = 0;
+
+    // Fully-qualified references, `use` lines among them.
+    let mut out = text.to_string();
+    let refs = references_in(&out, old);
+    if !refs.is_empty() {
+        hits += refs.len();
+        let mut s = String::with_capacity(out.len());
+        let mut last = 0;
+        for (a, e) in &refs {
+            s.push_str(&out[last..*a]);
+            if out.as_bytes()[*a] == b'\\' {
+                s.push('\\');
+            }
+            s.push_str(new);
+            last = *e;
         }
-        out.push_str(new);
-        last = *e;
+        s.push_str(&out[last..]);
+        out = s;
     }
-    out.push_str(&text[last..]);
-    Some((out, hits.len()))
+
+    // `use App\Models\{Order, User};`: take it out of the group, import it
+    // on its own.
+    let (prefix, item) = (namespace_of(old), old_cls);
+    for stmt in use_statements(&out).into_iter().rev() {
+        let body = out[stmt.clone()].to_string();
+        let Some((head, rest)) = body.split_once('{') else {
+            continue;
+        };
+        let group_prefix = head
+            .trim_start_matches("use")
+            .trim()
+            .trim_start_matches('\\');
+        if group_prefix.trim_end_matches('\\') != prefix {
+            continue;
+        }
+        let items: Vec<&str> = rest
+            .trim_end_matches(';')
+            .trim_end()
+            .trim_end_matches('}')
+            .split(',')
+            .collect();
+        let pos = items.iter().position(|i| {
+            let name = i.trim();
+            name == item || name.starts_with(&format!("{item} as "))
+        });
+        let Some(pos) = pos else { continue };
+        let alias = items[pos]
+            .trim()
+            .strip_prefix(item)
+            .unwrap_or("")
+            .to_string();
+        let kept: Vec<&str> = items
+            .iter()
+            .enumerate()
+            .filter(|(k, i)| *k != pos && !i.trim().is_empty())
+            .map(|(_, i)| i.trim())
+            .collect();
+        let alone = format!("use {new}{alias};");
+        let replacement = match kept.as_slice() {
+            [] => alone,
+            // One left: a plain import again.
+            [one] => format!(
+                "use {}\\{one};\n{alone}",
+                group_prefix.trim_end_matches('\\')
+            ),
+            _ => format!("{}{{{}}};\n{alone}", head, kept.join(", ")),
+        };
+        out.replace_range(stmt, &replacement);
+        hits += 1;
+    }
+
+    // The short name, where it is the class's: imported plainly, or the
+    // file is in the class's namespace.
+    let short = by_import.as_deref() == Some(old_cls) || (by_import.is_none() && same_ns);
+    if short && old_cls != new_cls {
+        // (Not the `use` lines themselves: they were rewritten above.)
+        let uses = use_statements(&out);
+        let refs: Vec<_> = short_refs(&out, old_cls)
+            .into_iter()
+            .filter(|r| !uses.iter().any(|u| u.start <= r.start && r.end <= u.end))
+            .collect();
+        hits += refs.len();
+        out = splice(&out, &refs, new_cls);
+    }
+    // A neighbour in the old namespace used it unimported; now it needs to.
+    if same_ns && by_import.is_none() && namespace_of(old) != namespace_of(new) {
+        let name = if old_cls != new_cls { new_cls } else { old_cls };
+        if !short_refs(&out, name).is_empty() {
+            out = add_import(&out, new);
+            hits += 1;
+        }
+    }
+    (hits > 0).then_some((out, hits))
 }
 
-/// Rewrite the moved file itself: its `namespace` line, and any self-references.
-pub fn rewrite_moved_file(text: &str, old_fqn: &str, new_fqn: &str) -> String {
+/// Rewrite the moved file itself: its `namespace` line, its own class name
+/// when that changes, and imports for `siblings` — the other classes of
+/// its old namespace — that it used without one.
+pub fn rewrite_moved_file(text: &str, old_fqn: &str, new_fqn: &str, siblings: &[String]) -> String {
     let (old_ns, new_ns) = (namespace_of(old_fqn), namespace_of(new_fqn));
     let (old_cls, new_cls) = (class_of(old_fqn), class_of(new_fqn));
 
-    let mut out = String::with_capacity(text.len());
-    for (i, line) in text.split_inclusive('\n').enumerate() {
-        let trimmed = line.trim_start();
-        // Only the declaration, and only if it says what we expect — a file
-        // whose namespace disagrees with its path is already broken, and
-        // rewriting it blind would hide that.
-        if trimmed.starts_with("namespace ") && line.contains(old_ns) && !old_ns.is_empty() {
-            out.push_str(&line.replacen(old_ns, new_ns, 1));
-            continue;
-        }
-        let _ = i;
-        // The class name itself, when it changed.
-        if old_cls != new_cls {
-            out.push_str(&rename_class_token(line, old_cls, new_cls));
-            continue;
-        }
-        out.push_str(line);
-    }
-    out
-}
-
-/// Replace the class name where it appears as a whole token on one line.
-fn rename_class_token(line: &str, old: &str, new: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut last = 0;
-    let mut from = 0;
-    while let Some(rel) = line[from..].find(old) {
-        let s = from + rel;
-        let e = s + old.len();
-        from = e;
-        let before_ok = s == 0 || !is_name_byte(bytes[s - 1]);
-        let after_ok = e >= bytes.len() || !is_name_byte(bytes[e]);
-        if before_ok && after_ok {
-            out.push_str(&line[last..s]);
-            out.push_str(new);
-            last = e;
+    let mut out = text.to_string();
+    // Only the declaration, and only if it says what we expect — a file
+    // whose namespace disagrees with its path is already broken, and
+    // rewriting it blind would hide that.
+    let moves_namespace =
+        !old_ns.is_empty() && old_ns != new_ns && declared_namespace(&out) == Some(old_ns);
+    if moves_namespace {
+        if let Some(s) = out.find(&format!("namespace {old_ns}")) {
+            out.replace_range(s + 10..s + 10 + old_ns.len(), new_ns);
         }
     }
-    out.push_str(&line[last..]);
+    // The class name itself, when it changed.
+    if old_cls != new_cls {
+        let refs = short_refs(&out, old_cls);
+        out = splice(&out, &refs, new_cls);
+    }
+    // Its old neighbours, named without an import, are in another
+    // namespace now.
+    if moves_namespace {
+        let imported = imports(&out);
+        for sib in siblings {
+            if sib == old_cls || imported.iter().any(|(a, _)| a == sib) {
+                continue;
+            }
+            if !short_refs(&out, sib).is_empty() {
+                out = add_import(&out, &format!("{old_ns}\\{sib}"));
+            }
+        }
+    }
     out
 }
 
@@ -291,11 +652,16 @@ impl MovePlan {
 /// honours ignore rules, so `vendor/` never reaches here. `read` resolves each
 /// to its current text, so open buffers can be served from memory rather than
 /// disk.
+///
+/// `siblings` are the short names of the other classes in the old
+/// namespace (its directory's files), which the moved file may use
+/// without importing them.
 pub fn plan_move<F>(
     roots: &[Psr4Root],
     old_fqn: &str,
     new_fqn: &str,
     files: &[PathBuf],
+    siblings: &[String],
     mut read: F,
 ) -> Option<MovePlan>
 where
@@ -315,7 +681,7 @@ where
     };
 
     if let Some(text) = read(&from) {
-        let updated = rewrite_moved_file(&text, old_fqn, new_fqn);
+        let updated = rewrite_moved_file(&text, old_fqn, new_fqn, siblings);
         plan.moved = Some(Rewrite {
             path: from.clone(),
             hits: usize::from(updated != text),
@@ -387,6 +753,7 @@ mod tests {
             "App\\Models\\Order",
             "App\\Domain\\Order",
             &paths,
+            &[],
             reader(files.clone()),
         )
         .unwrap();
@@ -416,6 +783,7 @@ mod tests {
             "App\\Models\\Order",
             "App\\Models\\Order",
             &paths,
+            &[],
             reader(vec![]),
         )
         .is_none());
@@ -430,6 +798,7 @@ mod tests {
             "App\\Models\\Order",
             "Nowhere\\Order",
             &paths,
+            &[],
             reader(vec![]),
         )
         .is_none());
@@ -447,6 +816,7 @@ mod tests {
             "App\\Models\\Order",
             "App\\Domain\\Order",
             &paths,
+            &[],
             reader(files.clone()),
         )
         .unwrap();
@@ -500,6 +870,132 @@ mod tests {
     }
 
     #[test]
+    fn a_string_is_not_a_reference_but_a_docblock_is() {
+        let text = "<?php\nuse App\\Models\\Order;\n$m = 'App\\Models\\Order';\n/** @var \\App\\Models\\Order $o */\n";
+        let (out, n) =
+            rewrite_references(text, "App\\Models\\Order", "App\\Domain\\Order").unwrap();
+        assert_eq!(n, 2, "{out}");
+        assert!(out.contains("$m = 'App\\Models\\Order';"), "{out}");
+        assert!(out.contains("@var \\App\\Domain\\Order $o"), "{out}");
+    }
+
+    #[test]
+    fn renaming_the_class_leaves_variables_properties_and_strings_alone() {
+        let text = "<?php\nnamespace App\\Models;\n\n/** An Order. */\nclass Order\n{\n    public $Order;\n    public function Order(): ?Order\n    {\n        $Order = Order::find(1);\n        $this->Order = $Order?->Order;\n        return new Order(['type' => 'Order']);\n    }\n}\n";
+        let out = rewrite_moved_file(text, "App\\Models\\Order", "App\\Models\\Purchase", &[]);
+        let want = "<?php\nnamespace App\\Models;\n\n/** An Purchase. */\nclass Purchase\n{\n    public $Order;\n    public function Order(): ?Purchase\n    {\n        $Order = Purchase::find(1);\n        $this->Order = $Order?->Order;\n        return new Purchase(['type' => 'Order']);\n    }\n}\n";
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn a_group_import_is_split_out() {
+        let text =
+            "<?php\nnamespace App\\Http;\n\nuse App\\Models\\{Order, User};\n\nOrder::all();\n";
+        let (out, _) =
+            rewrite_references(text, "App\\Models\\Order", "App\\Domain\\Order").unwrap();
+        assert!(
+            out.contains("use App\\Models\\User;\nuse App\\Domain\\Order;\n"),
+            "{out}"
+        );
+        assert!(out.contains("Order::all()"), "{out}");
+        // With others left in the group, and an alias.
+        let text = "<?php\nuse App\\Models\\{User, Order as O, Team};\nO::all();\n";
+        let (out, _) =
+            rewrite_references(text, "App\\Models\\Order", "App\\Domain\\Purchase").unwrap();
+        assert!(
+            out.contains("use App\\Models\\{User, Team};\nuse App\\Domain\\Purchase as O;"),
+            "{out}"
+        );
+        assert!(out.contains("O::all()"), "the alias still names it: {out}");
+    }
+
+    #[test]
+    fn a_renamed_class_is_renamed_where_it_is_imported() {
+        let text = "<?php\nnamespace App\\Http;\n\nuse App\\Models\\Order;\n\nclass C {\n    /** @return Order */\n    public function f(Order $order) { return Order::find($order->Order); }\n}\n";
+        let (out, _) =
+            rewrite_references(text, "App\\Models\\Order", "App\\Domain\\Purchase").unwrap();
+        assert!(out.contains("use App\\Domain\\Purchase;"), "{out}");
+        assert!(out.contains("@return Purchase"), "{out}");
+        assert!(
+            out.contains("f(Purchase $order) { return Purchase::find($order->Order); }"),
+            "{out}"
+        );
+        // An aliased import keeps naming it by the alias.
+        let text = "<?php\nuse App\\Models\\Order as Model;\nModel::find(1); Order::x();\n";
+        let (out, _) =
+            rewrite_references(text, "App\\Models\\Order", "App\\Domain\\Purchase").unwrap();
+        assert!(out.contains("Model::find(1); Order::x();"), "{out}");
+    }
+
+    #[test]
+    fn a_neighbour_in_the_old_namespace_gets_an_import() {
+        let text = "<?php\n\nnamespace App\\Models;\n\nuse Illuminate\\Database\\Eloquent\\Model;\n\nclass Customer extends Model\n{\n    public function orders() { return $this->hasMany(Order::class); }\n}\n";
+        let (out, _) =
+            rewrite_references(text, "App\\Models\\Order", "App\\Domain\\Order").unwrap();
+        assert!(
+            out.contains("use Illuminate\\Database\\Eloquent\\Model;\nuse App\\Domain\\Order;\n"),
+            "{out}"
+        );
+        // One that imports another `Order` means that one.
+        let text = "<?php\nnamespace App\\Models;\nuse Legacy\\Order;\nOrder::x();\n";
+        assert_eq!(
+            rewrite_references(text, "App\\Models\\Order", "App\\Domain\\Order"),
+            None
+        );
+        // No namespace change, no rename: nothing to do.
+        let text = "<?php\nnamespace App\\Models;\nOrder::x();\n";
+        assert_eq!(
+            rewrite_references(text, "App\\Models\\Order", "App\\Models\\Order"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_moved_file_imports_the_neighbours_it_used() {
+        let text = "<?php\n\nnamespace App\\Models;\n\nclass Order extends Model\n{\n    public function customer() { return $this->belongsTo(Customer::class); }\n    // Team is mentioned here only.\n}\n";
+        let siblings = vec![
+            "Customer".to_string(),
+            "Team".to_string(),
+            "Order".to_string(),
+        ];
+        let out = rewrite_moved_file(text, "App\\Models\\Order", "App\\Domain\\Order", &siblings);
+        assert!(
+            out.contains(
+                "namespace App\\Domain;\n\nuse App\\Models\\Customer;\nuse App\\Models\\Team;\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("use App\\Models\\Order;"), "{out}");
+    }
+
+    #[test]
+    fn strings_heredocs_and_comments_are_found() {
+        let text = "<?php\n$a = 'x\\'y'; // c ?>html<?php\n$b = <<<EOT\n  Order\n  EOT;\n#[Attr(Order::class)]\n/* Order */ Order::x();\n";
+        let kinds: Vec<Region> = regions(text).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                Region::Str,
+                Region::Comment,
+                Region::Html,
+                Region::Str,
+                Region::Comment
+            ]
+        );
+        // The attribute and the call are code; the heredoc isn't.
+        assert_eq!(
+            short_refs(text, "Order").len(),
+            3,
+            "attribute, comment, call"
+        );
+        // A Blade file is HTML through and through, but a full name in it
+        // is still a reference.
+        let blade = "<p>{{ \\App\\Models\\Order::count() }} orders</p>\n";
+        assert_eq!(references_in(blade, "App\\Models\\Order").len(), 1);
+        assert!(short_refs(blade, "Order").is_empty());
+    }
+
+    #[test]
     fn a_use_statement_is_a_reference() {
         let text = "<?php\nuse App\\Models\\Order;\nuse App\\Models\\OrderItem;\n";
         let hits = references_in(text, "App\\Models\\Order");
@@ -548,7 +1044,7 @@ mod tests {
     fn the_moved_file_gets_the_new_namespace() {
         let text =
             "<?php\n\nnamespace App\\Models;\n\nuse App\\Support\\Money;\n\nclass Order\n{\n}\n";
-        let out = rewrite_moved_file(text, "App\\Models\\Order", "App\\Domain\\Order");
+        let out = rewrite_moved_file(text, "App\\Models\\Order", "App\\Domain\\Order", &[]);
         assert!(out.contains("namespace App\\Domain;"), "{out}");
         assert!(
             out.contains("use App\\Support\\Money;"),
@@ -560,7 +1056,7 @@ mod tests {
     #[test]
     fn moving_and_renaming_at_once_updates_the_class_too() {
         let text = "<?php\nnamespace App\\Models;\n\nclass Order\n{\n    public function order(): Order { return new Order(); }\n}\n";
-        let out = rewrite_moved_file(text, "App\\Models\\Order", "App\\Domain\\Purchase");
+        let out = rewrite_moved_file(text, "App\\Models\\Order", "App\\Domain\\Purchase", &[]);
         assert!(out.contains("namespace App\\Domain;"), "{out}");
         assert!(out.contains("class Purchase"), "{out}");
         assert!(out.contains("new Purchase()"), "{out}");
@@ -574,7 +1070,7 @@ mod tests {
     fn a_namespace_line_that_disagrees_with_the_path_is_left_alone() {
         // Rewriting it blind would paper over a file that is already wrong.
         let text = "<?php\nnamespace Something\\Else;\n\nclass Order {}\n";
-        let out = rewrite_moved_file(text, "App\\Models\\Order", "App\\Domain\\Order");
+        let out = rewrite_moved_file(text, "App\\Models\\Order", "App\\Domain\\Order", &[]);
         assert!(out.contains("namespace Something\\Else;"), "{out}");
     }
 
@@ -645,6 +1141,7 @@ mod live_move {
             "App\\Models\\Order",
             "App\\Domain\\Order",
             &files,
+            &[],
             |p| std::fs::read_to_string(root.join(p)).ok(),
         )
         .expect("a plan");

@@ -352,18 +352,32 @@ impl AppState {
         .into_iter()
         .collect();
 
+        // The other classes of its namespace, from its directory: the moved
+        // file may name them without an import.
+        let siblings: Vec<String> = crate::move_class::path_for(&roots, &old_fqn)
+            .and_then(|from| std::fs::read_dir(project.join(from.parent()?)).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let class = name.strip_suffix(".php")?;
+                (!class.contains('.')).then(|| class.to_string())
+            })
+            .collect();
         let app = *self;
-        let plan = crate::move_class::plan_move(&roots, &old_fqn, new_fqn, &files, |p| {
-            let abs = project.join(p);
-            app.editor
-                .buffers
-                .with_untracked(|bs| {
-                    bs.iter()
-                        .find(|b| b.file.path.as_deref() == Some(abs.as_path()))
-                        .map(|b| b.doc.text().to_string())
-                })
-                .or_else(|| std::fs::read_to_string(&abs).ok())
-        });
+        let plan =
+            crate::move_class::plan_move(&roots, &old_fqn, new_fqn, &files, &siblings, |p| {
+                let abs = project.join(p);
+                app.editor
+                    .buffers
+                    .with_untracked(|bs| {
+                        bs.iter()
+                            .find(|b| b.file.path.as_deref() == Some(abs.as_path()))
+                            .map(|b| b.doc.text().to_string())
+                    })
+                    .or_else(|| std::fs::read_to_string(&abs).ok())
+            });
         match plan {
             Some(p) => self.rename.move_plan.set(Some(p)),
             None => Self::notify("that move has no PSR-4 destination"),

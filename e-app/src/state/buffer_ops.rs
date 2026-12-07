@@ -682,13 +682,13 @@ impl AppState {
             self.spawn_bg(
                 move || git::head_text(&path),
                 move |text: Option<String>| {
-                    if let Some(h) = &text {
-                        let now = doc.text().to_string();
-                        let lc = now.split_inclusive('\n').count().max(1);
-                        *marks.borrow_mut() = git::marks(h, &now, lc);
-                        doc.cache_rev().update(|r| *r += 1);
-                    }
-                    *head.borrow_mut() = text;
+                    let Some(h) = text else { return };
+                    let now = doc.text().to_string();
+                    let lc = now.split_inclusive('\n').count().max(1);
+                    *marks.borrow_mut() = git::marks(&h, &now, lc);
+                    // In place before the redraw, which reads it.
+                    *head.borrow_mut() = Some(h);
+                    doc.cache_rev().update(|r| *r += 1);
                 },
             );
         }

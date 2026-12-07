@@ -6,7 +6,8 @@ use floem::reactive::{
     create_effect, create_rw_signal, RwSignal, SignalGet, SignalUpdate, SignalWith,
 };
 use floem::views::{
-    container, dyn_container, dyn_stack, empty, label, scroll, stack, text_input, Decorators,
+    container, dyn_container, dyn_stack, empty, label, scroll, stack, text_input, virtual_stack,
+    Decorators,
 };
 use floem::IntoView;
 
@@ -2003,7 +2004,9 @@ pub fn db_confirm_dialog(state: AppState) -> impl IntoView {
             // A console run lists only the statements that need a look;
             // the others run with them.
             let all = match &c.run {
-                crate::state::ConfirmRun::Console(sql) => e_db::split_statements(sql).len(),
+                crate::state::ConfirmRun::Console(sql) => {
+                    e_db::split_statements(&state.console_engine(), sql).len()
+                }
                 crate::state::ConfirmRun::Transaction(_) => c.statements.len(),
             };
             let shown = c.statements.len();
@@ -2141,7 +2144,9 @@ pub fn db_confirm_dialog(state: AppState) -> impl IntoView {
         // Every statement that runs, not just the ones listed.
         Some(c) => {
             let all = match &c.run {
-                crate::state::ConfirmRun::Console(sql) => e_db::split_statements(sql).len(),
+                crate::state::ConfirmRun::Console(sql) => {
+                    e_db::split_statements(&state.console_engine(), sql).len()
+                }
                 crate::state::ConfirmRun::Transaction(_) => c.statements.len(),
             };
             format!("{} {all} statement(s)", c.verb)
@@ -4098,10 +4103,20 @@ fn result_tabs_strip(state: AppState) -> impl IntoView {
 
 fn result_grid(state: AppState) -> impl IntoView {
     // Header row.
+    // Keyed by place too: a JOIN can give two columns one name (`id`), and
+    // two items with one key left a header out.
     let header = dyn_stack(
-        move || state.db.result.get().map(|r| r.columns).unwrap_or_default(),
-        |c| c.clone(),
-        move |c| {
+        move || {
+            state
+                .db
+                .result
+                .with(|r| r.as_ref().map(|r| r.columns.clone()).unwrap_or_default())
+                .into_iter()
+                .enumerate()
+                .collect::<Vec<_>>()
+        },
+        |(i, c)| (*i, c.clone()),
+        move |(_, c)| {
             let col = c.clone();
             let col2 = c.clone();
             label(move || {
@@ -4150,16 +4165,20 @@ fn result_grid(state: AppState) -> impl IntoView {
             .background(theme::bg_hover())
     });
 
-    // Data rows.
-    let rows = dyn_stack(
-        move || {
-            state
-                .db
-                .result
-                .get()
-                .map(|r| r.rows.into_iter().enumerate().collect::<Vec<_>>())
+    // Data rows. Only the rows in view are built (each is 26pt high): a
+    // page of a thousand rows was twenty thousand cells, all of them laid
+    // out and styled.
+    let listed: RwSignal<Vec<(usize, Vec<Option<String>>)>> = create_rw_signal(Vec::new());
+    create_effect(move |_| {
+        let rows = state.db.result.with(|r| {
+            r.as_ref()
+                .map(|r| r.rows.iter().cloned().enumerate().collect())
                 .unwrap_or_default()
-        },
+        });
+        listed.set(rows);
+    });
+    let rows = virtual_stack(
+        move || listed,
         // By content too: a row's cells are drawn once, so a new result (a
         // tab, a page) with a row at the same place must make a new row.
         |(i, row)| (*i, row.clone()),
@@ -4175,6 +4194,8 @@ fn result_grid(state: AppState) -> impl IntoView {
                     };
                     label(move || text.clone())
                         .style(move |s| {
+                            // Only the rows in view exist, so a click
+                            // restyles a screenful of cells, not the page.
                             let selected = state.db.selected_cell.get() == Some((ri, ci));
                             let (pending_edit, pending_del) = state
                                 .db
@@ -4245,6 +4266,7 @@ fn result_grid(state: AppState) -> impl IntoView {
             })
         },
     )
+    .item_size_fixed(|| 26.0)
     .style(|s| s.flex_col());
 
     // Rows staged with "+ Row" (DB-303), above the table's own, until

@@ -58,7 +58,11 @@ impl PlanNode {
         all.into_iter()
             .map(|(_, n)| n)
             .filter(|n| n.own_cost.is_some_and(|c| c > 0.0))
-            .max_by(|a, b| a.own_cost.partial_cmp(&b.own_cost).unwrap())
+            // (NaN is filtered out above; `total_cmp` needs no unwrap.)
+            .max_by(|a, b| {
+                let cost = |n: &PlanNode| n.own_cost.unwrap_or(0.0);
+                cost(a).total_cmp(&cost(b))
+            })
     }
 }
 

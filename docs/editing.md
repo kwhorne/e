@@ -233,9 +233,18 @@ autoload it.
 
 Matching is by whole name. Moving `App\Models\Order` leaves
 `App\Models\OrderItem` alone, and `Legacy\App\Models\Order` is a different
-class. Aliased imports keep their alias; a leading `\` is preserved. Change the
-class name in the same move and its declaration and self-references follow —
-without renaming a method that happens to share the name.
+class. Aliased imports keep their alias; a leading `\` is preserved. Docblocks
+(`@var \App\Models\Order`) and Blade templates are rewritten too.
+
+- **Group imports.** `use App\Models\{Order, User};` loses `Order` and gets a
+  `use` of its new place beside it.
+- **Its old neighbours.** A class in the old namespace that used it without
+  an import gets one, and so does the moved class for the neighbours it used.
+- **Renaming in the same move.** Change the class name too, and its
+  declaration, self-references and every short-name use in files that import
+  it follow — `Order::find()`, `new Order`, `@return Order`. Not a variable
+  (`$Order`), a property or method (`->Order`, `function Order`), a constant
+  (`::Order`), or a file that imports it under an alias.
 
 > References inside strings are not rewritten. A class name in a config array is
 > indistinguishable from prose, and silently editing a string is the worse

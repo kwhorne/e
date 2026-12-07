@@ -1705,6 +1705,23 @@ impl AppState {
         self.db_explain_sql(entry, sql);
     }
 
+    /// The engine of the connection the console runs on, so its script is
+    /// split and searched for `:params` as that server reads it. Empty
+    /// without one, which reads as MySQL.
+    pub(crate) fn console_engine(&self) -> String {
+        self.db
+            .result_key
+            .get_untracked()
+            .and_then(|key| {
+                self.db.conns.with_untracked(|c| {
+                    c.iter()
+                        .find(|e| e.key() == key)
+                        .map(|e| e.config.engine.clone())
+                })
+            })
+            .unwrap_or_default()
+    }
+
     /// The console's selection, or else the statement the caret is in.
     fn console_sql_under_cursor(&self) -> String {
         let text = self.db.query_text.get_untracked();
@@ -1726,7 +1743,7 @@ impl AppState {
                 }
                 // Otherwise the statement containing the caret.
                 let off = cursor.offset();
-                let ranges = e_db::split_statement_ranges(&text);
+                let ranges = e_db::split_statement_ranges(&self.console_engine(), &text);
                 ranges
                     .iter()
                     .find(|(s, e)| *s <= off && off <= *e)
@@ -1741,7 +1758,7 @@ impl AppState {
     /// destructive/non-local confirmation (DB-702/703).
     fn run_console_sql(&self, sql: String) {
         // Prompt for named parameters if any are present.
-        let params = e_db::find_params(&sql);
+        let params = e_db::find_params(&self.console_engine(), &sql);
         if !params.is_empty() {
             let last = self.db.param_last.get_untracked();
             let fields = params
@@ -1763,7 +1780,7 @@ impl AppState {
         }) else {
             return;
         };
-        let statements = e_db::split_statements(&sql);
+        let statements = e_db::split_statements(&entry.config.engine, &sql);
         if statements.is_empty() {
             return;
         }
@@ -1814,19 +1831,7 @@ impl AppState {
             }
         });
         self.db.params.set(None);
-        let engine = self
-            .db
-            .result_key
-            .get_untracked()
-            .and_then(|key| {
-                self.db.conns.with_untracked(|c| {
-                    c.iter()
-                        .find(|e| e.key() == key)
-                        .map(|e| e.config.engine.clone())
-                })
-            })
-            .unwrap_or_default();
-        let sql = e_db::substitute_params(&engine, &p.sql, &values);
+        let sql = e_db::substitute_params(&self.console_engine(), &p.sql, &values);
         self.run_console_sql(sql);
     }
 
@@ -1874,7 +1879,7 @@ impl AppState {
             return;
         };
         // Split into individual statements so each gets its own result tab.
-        let statements = e_db::split_statements(&sql);
+        let statements = e_db::split_statements(&entry.config.engine, &sql);
         if statements.is_empty() {
             return;
         }
@@ -2418,6 +2423,12 @@ impl AppState {
         let Some(cell) = result.rows.get(row).and_then(|r| r.get(col)) else {
             return;
         };
+        // A long binary value shows as its length and a hash: written back,
+        // that text would replace the bytes.
+        if cell.as_deref().is_some_and(e_db::is_opaque_binary) {
+            Self::notify("Binary values over 64 bytes can't be edited in the grid");
+            return;
+        }
         let column = result.columns.get(col).cloned().unwrap_or_default();
         // A one-line value of a JSON column opens laid out (DB-304).
         let is_json_col = self.db.columns.with_untracked(|cols| {
@@ -2731,11 +2742,9 @@ impl AppState {
             let row_values = self.db.result.with_untracked(|r| {
                 let r = r.as_ref()?;
                 let shown = r.rows.get(row)?;
-                self.db.columns.with_untracked(|cols| {
-                    self.db.pending_edits.with_untracked(|edits| {
-                        Some(row_for_undo(cols, &r.columns, shown, &pk, edits))
-                    })
-                })
+                self.db
+                    .pending_edits
+                    .with_untracked(|edits| Some(row_for_undo(&r.columns, shown, &pk, edits)))
             });
             self.db
                 .deleted_rows
@@ -3335,22 +3344,16 @@ fn same_database(a: &e_db::DbConfig, b: &e_db::DbConfig) -> bool {
 
 /// A row staged for deletion as the database has it, to insert again: the
 /// shown values, with any staged edit's value put back to what was read.
-/// `None` for a table with binary columns, whose values the grid shows only
-/// as their size.
+/// `None` when a value is binary and too long for the grid to show (its
+/// size and a hash): that can't be written back. A shorter one is shown as
+/// its bytes (`\x…`) and goes back as them.
 fn row_for_undo(
-    columns: &[e_db::ColumnInfo],
     shown_columns: &[String],
     shown: &[Option<String>],
     pk: &RowPk,
     edits: &PendingEdits,
 ) -> Option<RowPk> {
-    let binary = columns.iter().any(|c| {
-        let t = c.data_type.to_ascii_lowercase();
-        ["blob", "binary", "bytea", "image"]
-            .iter()
-            .any(|b| t.contains(b))
-    });
-    if binary {
+    if shown.iter().flatten().any(|v| e_db::is_opaque_binary(v)) {
         return None;
     }
     Some(
@@ -3829,17 +3832,6 @@ mod tab_tests {
     #[test]
     fn a_deleted_row_comes_back_as_it_was_read() {
         use crate::state::PendingEdit;
-        let col = |name: &str, ty: &str| e_db::ColumnInfo {
-            name: name.into(),
-            data_type: ty.into(),
-            nullable: true,
-            key: String::new(),
-        };
-        let cols = vec![
-            col("id", "integer"),
-            col("name", "text"),
-            col("note", "text"),
-        ];
         let shown_cols: Vec<String> = ["id", "name", "note"].map(String::from).to_vec();
         let pk: RowPk = vec![("id".into(), Some("1".into()))];
         // `name` shows a staged edit; the row goes back with what was read.
@@ -3855,18 +3847,26 @@ mod tab_tests {
         );
         let shown = vec![Some("1".into()), Some("edited".into()), None];
         assert_eq!(
-            row_for_undo(&cols, &shown_cols, &shown, &pk, &edits),
+            row_for_undo(&shown_cols, &shown, &pk, &edits),
             Some(vec![
                 ("id".into(), Some("1".into())),
                 ("name".into(), Some("ada".into())),
                 ("note".into(), None),
             ])
         );
-        let with_blob = vec![col("id", "integer"), col("avatar", "BLOB")];
-        assert_eq!(
-            row_for_undo(&with_blob, &shown_cols, &shown, &pk, &edits),
-            None
-        );
+        // A short binary value goes back as its bytes; a long one can't.
+        let small = vec![
+            Some("1".into()),
+            Some("edited".into()),
+            Some("\\x00ff".into()),
+        ];
+        assert!(row_for_undo(&shown_cols, &small, &pk, &edits).is_some());
+        let big = vec![
+            Some("1".into()),
+            Some("edited".into()),
+            Some(e_db::binary_cell(&[0u8; 100])),
+        ];
+        assert_eq!(row_for_undo(&shown_cols, &big, &pk, &edits), None);
     }
 
     #[test]

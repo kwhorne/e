@@ -3804,7 +3804,11 @@ mod pg_live_tests {
         assert!(err.to_lowercase().contains("cancel"), "{err}");
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
         eprintln!("clickhouse: cancelled after {:?}", t.elapsed());
-        assert!(conn.ch_running.lock().unwrap().is_empty());
+        assert!(conn
+            .ch_running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
         assert!(query(&conn, "SELECT 1", 10).is_ok());
     }
 
@@ -4106,7 +4110,11 @@ mod pg_live_tests {
         let r = handle.join().unwrap().unwrap();
         assert_eq!(r.rows[0][0].as_deref(), Some("1"));
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
-        assert!(conn.mysql_running.lock().unwrap().is_empty());
+        assert!(conn
+            .mysql_running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
         assert!(query(&conn, "SELECT 1", 10).is_ok());
     }
 
@@ -5558,7 +5566,11 @@ mod tests {
             assert!(err.contains("interrupted"), "{err}");
             assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
             // Nothing left to interrupt; the next query runs.
-            assert!(conn.sqlite_running.lock().unwrap().is_empty());
+            assert!(conn
+                .sqlite_running
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty());
             assert!(query(&conn, "SELECT 1", 10).is_ok());
         }
 

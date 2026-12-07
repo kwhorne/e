@@ -139,6 +139,8 @@ impl AppState {
         let dirty = RwSignal::new(!initial.is_empty());
         let undo = Rc::new(RefCell::new(e_core::undotree::UndoTree::new(&initial)));
         let undo_nav = Rc::new(std::cell::Cell::new(false));
+        let in_tree = Rc::new(std::cell::Cell::new(false));
+        let opened_at = undo.borrow().current_id();
         let editors = crate::per_pane::PerPane::new(id, self.panes(), None);
 
         {
@@ -147,8 +149,13 @@ impl AppState {
             let highlights = highlights.clone();
             let undo = undo.clone();
             let undo_nav = undo_nav.clone();
+            let in_tree = in_tree.clone();
             doc.clone().add_on_update(move |update| {
                 crate::state::settle_carets(editors, &update, &doc2.text());
+                // An edit of the user's own: ⌘Z is the editor's again.
+                if !undo_nav.get() {
+                    in_tree.set(false);
+                }
                 // Only on the change: every subscriber (title, tab, status)
                 // re-renders on a set, even to the same value.
                 if !dirty.get_untracked() {
@@ -210,6 +217,8 @@ impl AppState {
             caught: Rc::new(RefCell::new(Vec::new())),
             undo,
             undo_nav,
+            opened_at,
+            in_tree,
             tab_width: self.settings.get_untracked().tab_width,
             editorconfig: e_core::editorconfig::EditorConfig::default(),
         };
@@ -721,6 +730,8 @@ impl AppState {
             Rc::new(RefCell::new(t))
         };
         let undo_nav = Rc::new(std::cell::Cell::new(false));
+        let in_tree = Rc::new(std::cell::Cell::new(false));
+        let opened_at = undo.borrow().current_id();
 
         // Hand the document to the language server, if we have one.
         if let (Some(lang_id), Some(uri)) = (self.lsp_language_id(language), uri.as_ref()) {
@@ -749,6 +760,7 @@ impl AppState {
             let uri = uri.clone();
             let undo = undo.clone();
             let undo_nav = undo_nav.clone();
+            let in_tree = in_tree.clone();
             let undo_path = undo_path.clone();
             // Generation of the newest scheduled background highlight. Bumped on
             // every edit so a job that finishes after a later keystroke is dropped
@@ -781,6 +793,10 @@ impl AppState {
                         app.follow_breakpoints(path, old, text);
                         app.follow_caught(path, old, text);
                     }
+                }
+                // An edit of the user's own: ⌘Z is the editor's again.
+                if !undo_nav.get() {
+                    in_tree.set(false);
                 }
                 if !undo_nav.get() && !large {
                     let now = now_ms() as u64;
@@ -930,6 +946,8 @@ impl AppState {
             caught: Rc::new(RefCell::new(Vec::new())),
             undo,
             undo_nav,
+            opened_at,
+            in_tree,
             tab_width: ec_tab,
             editorconfig: ec,
         };
@@ -1116,6 +1134,17 @@ impl AppState {
             Ok(()) => {
                 buf.mark_saved();
                 buf.disk_changed.set(false);
+                // The history with it, written off the UI thread: the one
+                // written while typing is throttled, and could miss the last
+                // edits before a quit — and ⌘Z after a restart needs them.
+                if !buf.large {
+                    if let Some(json) = buf.undo.borrow().json() {
+                        let undo_path = undo_store_path(&path);
+                        std::thread::spawn(move || {
+                            let _ = buffer::write(&undo_path, &json);
+                        });
+                    }
+                }
                 Self::refresh_disk_mtime(&buf);
                 self.fs_rev.update(|r| *r += 1);
                 self.load_blame(buf.id);

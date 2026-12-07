@@ -296,6 +296,27 @@ fn sticky_header(state: AppState, pane_idx: u8) -> impl IntoView {
     })
 }
 
+/// Whether `key` with `mods` is undo (`Some(false)`) or redo
+/// (`Some(true)`), as the editor binds them: ⌘Z, ⌘⇧Z and ⌘Y on a Mac,
+/// Ctrl elsewhere.
+fn undo_key(key: &floem::keyboard::Key, mods: floem::keyboard::Modifiers) -> Option<bool> {
+    let primary = if cfg!(target_os = "macos") {
+        mods.meta() && !mods.control()
+    } else {
+        mods.control() && !mods.meta()
+    };
+    if !primary || mods.alt() {
+        return None;
+    }
+    match key {
+        floem::keyboard::Key::Character(c) if c.eq_ignore_ascii_case("z") => Some(mods.shift()),
+        floem::keyboard::Key::Character(c) if c.eq_ignore_ascii_case("y") && !mods.shift() => {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 fn pane(state: AppState, pane_idx: u8) -> impl IntoView {
     let active_sig: RwSignal<Option<u64>> = if pane_idx == 1 {
         state.editor.active2
@@ -316,6 +337,13 @@ fn pane(state: AppState, pane_idx: u8) -> impl IntoView {
                 if let KeyInput::Keyboard(key, physical) = &kp.key {
                     if handle_shortcut(state, key, Some(physical), mods) {
                         return CommandExecuted::Yes;
+                    }
+                    // ⌘Z / ⌘⇧Z (Ctrl elsewhere) past the start of this
+                    // session's history go on into the saved undo tree.
+                    if let Some(redo) = undo_key(key, mods) {
+                        if state.history_step(redo) {
+                            return CommandExecuted::Yes;
+                        }
                     }
                     // Auto-pairing for plain typed brackets/quotes — and on
                     // macOS those typed with ⌥, as `[ ] { }` are on a

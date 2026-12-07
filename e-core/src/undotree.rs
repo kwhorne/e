@@ -319,6 +319,11 @@ impl UndoTree {
         self.edit_bytes = self.nodes.iter().map(UndoNode::edit_bytes).sum();
     }
 
+    /// The node the text is at now.
+    pub fn current_id(&self) -> usize {
+        self.current
+    }
+
     /// Move to the parent state.
     pub fn undo(&mut self) -> Option<String> {
         let p = self.nodes[self.current].parent?;
@@ -411,6 +416,12 @@ impl UndoTree {
             return None;
         }
         self.last_save_ms = now_ms;
+        serde_json::to_string(self).ok()
+    }
+
+    /// The tree serialised for writing, now — when the file is saved, so
+    /// its history on disk is never behind it.
+    pub fn json(&self) -> Option<String> {
         serde_json::to_string(self).ok()
     }
 

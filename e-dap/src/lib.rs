@@ -208,7 +208,10 @@ impl DapClient {
 
     fn send(&self, msg: &Value) -> Result<()> {
         let body = serde_json::to_vec(msg)?;
-        let mut w = self.writer.lock().unwrap();
+        let mut w = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         write!(w, "Content-Length: {}\r\n\r\n", body.len())?;
         w.write_all(&body)?;
         w.flush()?;
@@ -220,7 +223,10 @@ impl DapClient {
     pub fn request(&self, command: &str, arguments: Value, timeout: Duration) -> Result<Value> {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = bounded(1);
-        self.pending.lock().unwrap().insert(seq, tx);
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(seq, tx);
 
         let mut msg = json!({ "seq": seq, "type": "request", "command": command });
         if !arguments.is_null() {
@@ -238,7 +244,10 @@ impl DapClient {
                 Err(anyhow!("DAP {command} failed: {msg}"))
             }
             Err(_) => {
-                self.pending.lock().unwrap().remove(&seq);
+                self.pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&seq);
                 Err(anyhow!("DAP request `{command}` timed out"))
             }
         }
@@ -526,7 +535,9 @@ fn read_loop(reader: impl Read, pending: Pending, writer: Writer, on_event: Even
             // EOF or error: the adapter exited. Fail pending requests fast
             // instead of letting them wait for their timeouts.
             Ok(None) | Err(_) => {
-                let mut map = pending.lock().unwrap();
+                let mut map = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for (_, tx) in map.drain() {
                     let _ = tx.send(Err(json!({ "message": "adapter exited" })));
                 }
@@ -537,7 +548,11 @@ fn read_loop(reader: impl Read, pending: Pending, writer: Writer, on_event: Even
         match msg.get("type").and_then(|t| t.as_str()) {
             Some("response") => {
                 let request_seq = msg["request_seq"].as_i64().unwrap_or(-1);
-                if let Some(tx) = pending.lock().unwrap().remove(&request_seq) {
+                if let Some(tx) = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&request_seq)
+                {
                     if msg["success"].as_bool().unwrap_or(false) {
                         let _ = tx.send(Ok(msg.get("body").cloned().unwrap_or(Value::Null)));
                     } else {

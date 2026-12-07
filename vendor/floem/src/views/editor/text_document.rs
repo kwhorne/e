@@ -119,6 +119,12 @@ impl TextDocument {
         self.buffer.with_untracked(|b| b.rev())
     }
 
+    /// (e) Whether this document's own history has an edit to undo, and one
+    /// to redo. `e` falls back to its saved undo tree when it hasn't.
+    pub fn can_undo_redo(&self) -> (bool, bool) {
+        self.buffer.with_untracked(|b| (b.can_undo(), b.can_redo()))
+    }
+
     fn update_cache_rev(&self) {
         self.cache_rev.try_update(|cache_rev| {
             *cache_rev += 1;

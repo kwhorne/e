@@ -404,11 +404,19 @@ impl Inner {
     }
 
     fn ready_state(&self) -> u8 {
-        *self.ready.0.lock().unwrap()
+        *self
+            .ready
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn set_ready(&self, state: u8) {
-        let mut g = self.ready.0.lock().unwrap();
+        let mut g = self
+            .ready
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *g = state;
         self.ready.1.notify_all();
     }
@@ -424,7 +432,10 @@ impl Inner {
     }
 
     fn fail_pending(&self, why: &str) {
-        let mut map = self.pending.lock().unwrap();
+        let mut map = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (_, tx) in map.drain() {
             let _ = tx.send(Err(Value::String(why.into())));
         }
@@ -680,7 +691,12 @@ impl LspClient {
                     on_event(ServerEvent::Ready);
                 }
                 Err(e) => {
-                    client.inner.queued.lock().unwrap().clear();
+                    client
+                        .inner
+                        .queued
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
                     client.inner.set_ready(FAILED);
                     on_event(ServerEvent::InitFailed(format!("{e:#}")));
                 }
@@ -709,7 +725,9 @@ impl LspClient {
     /// Returns whether the server is ready for requests.
     pub fn wait_ready(&self, timeout: Duration) -> bool {
         let (lock, cvar) = &self.inner.ready;
-        let guard = lock.lock().unwrap();
+        let guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *guard != STARTING {
             return *guard == READY;
         }
@@ -843,9 +861,17 @@ impl LspClient {
     /// (edits made while it was starting are folded into one `didOpen`), then
     /// everything else that was queued, in order.
     fn become_ready(&self) {
-        let mut q = self.inner.queued.lock().unwrap();
+        let mut q = self
+            .inner
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         {
-            let docs = self.inner.docs.lock().unwrap();
+            let docs = self
+                .inner
+                .docs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (uri, doc) in docs.iter() {
                 let _ = self.inner.send_value(&did_open_msg(
                     uri,
@@ -886,9 +912,20 @@ impl LspClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value> {
-        let prev = self.inner.latest.lock().unwrap().remove(method);
+        let prev = self
+            .inner
+            .latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(method);
         if let Some(prev) = prev {
-            if let Some(tx) = self.inner.pending.lock().unwrap().remove(&prev) {
+            if let Some(tx) = self
+                .inner
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&prev)
+            {
                 let _ = tx.send(Err(Value::String("superseded".into())));
                 let _ = self.inner.send_value(&json!({
                     "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": prev }
@@ -922,9 +959,17 @@ impl LspClient {
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = bounded(1);
-        self.inner.pending.lock().unwrap().insert(id, tx);
+        self.inner
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, tx);
         if let Some(key) = track {
-            self.inner.latest.lock().unwrap().insert(key, id);
+            self.inner
+                .latest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, id);
         }
 
         let sent = self.inner.send_value(&json!({
@@ -932,20 +977,32 @@ impl LspClient {
         }));
         let out = match sent {
             Err(e) => {
-                self.inner.pending.lock().unwrap().remove(&id);
+                self.inner
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
                 Err(e)
             }
             Ok(()) => match rx.recv_timeout(timeout) {
                 Ok(Ok(result)) => Ok(result),
                 Ok(Err(err)) => Err(anyhow!("LSP error for {method}: {err}")),
                 Err(_) => {
-                    self.inner.pending.lock().unwrap().remove(&id);
+                    self.inner
+                        .pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&id);
                     Err(anyhow!("LSP request `{method}` timed out"))
                 }
             },
         };
         if let Some(key) = track {
-            let mut latest = self.inner.latest.lock().unwrap();
+            let mut latest = self
+                .inner
+                .latest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if latest.get(key) == Some(&id) {
                 latest.remove(key);
             }
@@ -957,7 +1014,11 @@ impl LspClient {
     /// completes; dropped if it failed.
     pub fn notify(&self, method: &str, params: Value) {
         let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
-        let mut q = self.inner.queued.lock().unwrap();
+        let mut q = self
+            .inner
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match self.inner.ready_state() {
             READY => {
                 drop(q);
@@ -990,11 +1051,19 @@ impl LspClient {
         version: i64,
         text: std::sync::Arc<String>,
     ) {
-        let q = self.inner.queued.lock().unwrap();
-        self.inner.docs.lock().unwrap().insert(
-            uri.to_string(),
-            Doc::new(text.clone(), language_id, version),
-        );
+        let q = self
+            .inner
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner
+            .docs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                uri.to_string(),
+                Doc::new(text.clone(), language_id, version),
+            );
         if self.inner.ready_state() != READY {
             return; // opened from the mirror once the handshake completes
         }
@@ -1015,9 +1084,17 @@ impl LspClient {
     /// [`Self::did_change`] with text the caller shares with the other
     /// servers for the same file, so it is held once.
     pub fn did_change_shared(&self, uri: &str, version: i64, text: std::sync::Arc<String>) {
-        let q = self.inner.queued.lock().unwrap();
+        let q = self
+            .inner
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ready = self.inner.ready_state() == READY;
-        let mut docs = self.inner.docs.lock().unwrap();
+        let mut docs = self
+            .inner
+            .docs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let doc = docs
             .entry(uri.to_string())
             .or_insert_with(|| Doc::new(std::sync::Arc::new(String::new()), "", 0));
@@ -1075,8 +1152,16 @@ impl LspClient {
     }
 
     pub fn did_close(&self, uri: &str) {
-        let q = self.inner.queued.lock().unwrap();
-        self.inner.docs.lock().unwrap().remove(uri);
+        let q = self
+            .inner
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.inner
+            .docs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(uri);
         if self.inner.ready_state() != READY {
             return; // never opened on the server
         }
@@ -1727,7 +1812,12 @@ fn read_loop(stdout: impl Read, inner: Arc<Inner>, on_event: Arc<EventHandler>) 
         if has_id && !has_method {
             // Response to one of our requests.
             let id = msg["id"].as_i64().unwrap_or(-1);
-            if let Some(tx) = inner.pending.lock().unwrap().remove(&id) {
+            if let Some(tx) = inner
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id)
+            {
                 if let Some(err) = msg.get("error") {
                     let _ = tx.send(Err(err.clone()));
                 } else {
@@ -2192,14 +2282,18 @@ mod tests {
     fn diagnostics_arrive_in_byte_columns() {
         let inner = test_inner();
         let uri = "file:///p/a.php";
-        inner.docs.lock().unwrap().insert(
-            uri.into(),
-            Doc::new(
-                std::sync::Arc::new("// Håndter feil\n$x = fungerer();".to_string()),
-                "php",
-                1,
-            ),
-        );
+        inner
+            .docs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                uri.into(),
+                Doc::new(
+                    std::sync::Arc::new("// Håndter feil\n$x = fungerer();".to_string()),
+                    "php",
+                    1,
+                ),
+            );
         // The server flags `fungerer` on line 1: UTF-16 columns 5..13 (ASCII
         // line, so unchanged), and something at UTF-16 column 10 on line 0,
         // which sits after the 2-byte `å`, so bytes = 11.
@@ -2312,7 +2406,14 @@ mod tests {
         let (a, _fa) = offline_client(READY);
         let (b, _fb) = offline_client(READY);
         let uri = "file:///p/a.php";
-        let held = |c: &LspClient| c.inner.docs.lock().unwrap()[uri].text.clone();
+        let held = |c: &LspClient| {
+            c.inner
+                .docs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)[uri]
+                .text
+                .clone()
+        };
 
         let text = Arc::new("<?php\n".to_string());
         a.did_open_shared(uri, "php", 1, text.clone());

@@ -113,6 +113,10 @@ pub fn undo_tree_panel(state: AppState) -> impl IntoView {
 
     let list = dyn_stack(
         move || {
+            // Closed, it reads nothing: the walk ran on every keystroke.
+            if !state.editor.undo_open.get() {
+                return Vec::new();
+            }
             let _ = state.editor.undo_rev.get();
             let _ = state.editor.active.get();
             rows(state)
@@ -120,7 +124,9 @@ pub fn undo_tree_panel(state: AppState) -> impl IntoView {
                 .map(|r| (r.id, r))
                 .collect::<Vec<_>>()
         },
-        |(id, _)| *id,
+        // By what a row shows too: keyed by id alone, a row was drawn once,
+        // and the ● stayed where the history first was.
+        |(id, r)| (*id, r.current, r.label.clone()),
         move |(_, r)| {
             let indent = 8.0 + r.depth as f64 * 16.0;
             let dot = if r.current { "●" } else { "○" };

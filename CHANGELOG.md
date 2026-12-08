@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Typing is faster in Blade, JavaScript, TypeScript, HTML and Vue files.**
+  These are coloured by re-reading the whole file on every keystroke, and
+  that ran on the UI thread for files up to 64 KB. Now it does so only up to
+  16 KB, and beyond that off the UI thread, while the colours on screen move
+  with each edit so they stay on their text. Measured per keystroke: a
+  48 KB Blade view 5.6 ms → 0.6 ms, 23 KB of JavaScript 3.0 ms → 0.4 ms.
+- **The git change markers are worked out off the UI thread**, once typing
+  pauses (80 ms), and move with the lines meanwhile. The diff against HEAD
+  cost up to 4 ms a keystroke in a 100 KB file that differs a lot from HEAD.
+- **A file where incremental colouring turns slow moves to the full path.**
+  Where a line is the whole file (minified JSON: 10 ms a keystroke at
+  100 KB) or nothing parses (44 ms a keystroke in a broken 100 KB PHP file),
+  two slow keystrokes in a row send it off the UI thread for good — the broken
+  file went from 44 ms to 0.9 ms a keystroke.
+
+### Added
+
+- `E_PERF=1` logs what each edit costs on the UI thread, for reporting slow
+  typing (see Troubleshooting).
+
 ## [0.34.2] - 2026-12-07
 
 ### Fixed

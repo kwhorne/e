@@ -772,8 +772,12 @@ impl AppState {
             // every edit so a job that finishes after a later keystroke is dropped
             // instead of painting stale colours.
             let hl_gen: Rc<std::cell::Cell<u64>> = Rc::new(std::cell::Cell::new(0));
+            let marks_gen: Rc<std::cell::Cell<u64>> = Rc::new(std::cell::Cell::new(0));
+            // Incremental updates in a row that took too long (see below).
+            let slow_updates = std::cell::Cell::new(0u8);
             let syntax = syntax.clone();
             doc.clone().add_on_update(move |update| {
+                let started = perf_log().then(std::time::Instant::now);
                 crate::state::settle_carets(editors, &update, &doc.text());
                 app.editor.last_edit.set(now_ms());
                 // A peek shows the hunk as it was; an edit may have moved it.
@@ -837,29 +841,42 @@ impl AppState {
                     // it goes for good and the paths below take over.
                     syntax.borrow_mut().take();
                 }
+                // The text before this edit, for moving what's on screen
+                // along with it while the real thing is worked out.
+                let old_text = || update.old_text().map(|r| r.to_string());
                 if large {
                     // No highlighting for very large files.
                 } else if incremental {
                     // Supersede any background highlight still running from
                     // when this file was larger.
                     hl_gen.set(hl_gen.get() + 1);
+                    let started = std::time::Instant::now();
                     if let Some(tree) = syntax.borrow_mut().as_mut() {
                         tree.update(text, &mut highlights.borrow_mut());
                     }
-                    if let Some(head) = &*head_text.borrow() {
-                        let lc = text.split_inclusive('\n').count().max(1);
-                        *git_marks.borrow_mut() = git::marks(head, text, lc);
+                    // Re-highlighting whole lines is slow where a line is the
+                    // whole file (100 KB of minified JSON: 10 ms a keystroke),
+                    // and error recovery where nothing parses. Slow twice in
+                    // a row, the file goes over to the full path for good,
+                    // which keeps the UI thread out of it past 16 KB.
+                    if started.elapsed() > INCREMENTAL_TOO_SLOW {
+                        slow_updates.set(slow_updates.get() + 1);
+                        if slow_updates.get() >= 2 {
+                            syntax.borrow_mut().take();
+                        }
+                    } else {
+                        slow_updates.set(0);
                     }
                 } else if text.len() <= SYNC_HIGHLIGHT_LIMIT {
+                    hl_gen.set(hl_gen.get() + 1);
                     *highlights.borrow_mut() = highlight_lines(language, text);
-                    if let Some(head) = &*head_text.borrow() {
-                        let lc = text.split_inclusive('\n').count().max(1);
-                        *git_marks.borrow_mut() = git::marks(head, text, lc);
-                    }
                 } else {
                     // Too expensive to keep inline — see SYNC_HIGHLIGHT_LIMIT.
-                    // The previous colours stay on screen until the new ones
-                    // land, which reads as a brief lag rather than a freeze.
+                    // Until the new colours land, the ones on screen move
+                    // with the edit, so they stay on their text.
+                    if let Some(old) = old_text() {
+                        e_core::syntax::shift_spans(&mut highlights.borrow_mut(), &old, text);
+                    }
                     let gen = hl_gen.get() + 1;
                     hl_gen.set(gen);
                     schedule_highlight(
@@ -867,9 +884,25 @@ impl AppState {
                         gen,
                         hl_gen.clone(),
                         language,
-                        text.to_string(),
-                        head_text.borrow().clone(),
                         highlights.clone(),
+                        doc.clone(),
+                    );
+                }
+                // Git markers: a diff against HEAD, which costs most where
+                // the file has changed most (4 ms a keystroke for 100 KB),
+                // so it runs off the UI thread once typing pauses. Meanwhile
+                // the markers move with the lines.
+                if !large && head_text.borrow().is_some() {
+                    if let Some(old) = old_text() {
+                        git::shift_marks(&mut git_marks.borrow_mut(), &old, text);
+                    }
+                    let gen = marks_gen.get() + 1;
+                    marks_gen.set(gen);
+                    schedule_marks(
+                        app.cx,
+                        gen,
+                        marks_gen.clone(),
+                        head_text.clone(),
                         git_marks.clone(),
                         doc.clone(),
                     );
@@ -899,6 +932,13 @@ impl AppState {
                 // Laravel query-builder lint (unknown columns).
                 app.refresh_lint(id);
                 app.follow_evals(id);
+                if let Some(started) = started {
+                    eprintln!(
+                        "e: perf: edit took {:.2} ms ({} KB)",
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        text.len() / 1024
+                    );
+                }
             });
         }
 
@@ -1215,4 +1255,11 @@ fn line_ending_of(text: &str) -> &'static str {
         Some(i) if i > 0 && text.as_bytes()[i - 1] == b'\r' => "\r\n",
         _ => "\n",
     }
+}
+
+/// `E_PERF=1`: log what each edit costs on the UI thread, for finding what
+/// makes typing slow.
+fn perf_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("E_PERF").is_ok_and(|v| v == "1" || v == "true"))
 }

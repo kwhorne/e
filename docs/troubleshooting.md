@@ -89,6 +89,12 @@ This shouldn't happen — if it does, please
 [open an issue](https://github.com/kwhorne/e/issues) with your OS version and
 what you were doing. Include any output from running `e` in a terminal.
 
+**Typing feels slow in one file.** Start `e` from a terminal with
+`E_PERF=1 e path/to/file` and type a few characters: each edit logs what it
+cost on the UI thread (`e: perf: edit took 0.61 ms (48 KB)`). Include those
+lines, the file's size and language in the issue. Very long lines (a minified
+file on one line) are slow to lay out whatever the language.
+
 ## A file won't open: "it looks like a binary file" / "it is … MB"
 
 `e` doesn't open binary files (a NUL byte in the first 8 KB, such as

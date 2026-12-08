@@ -1686,7 +1686,13 @@ fn is_open_project(roots: &[PathBuf], path: &std::path::Path) -> bool {
 /// the session isn't saved until they are all back.
 static RESTORING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-const SYNC_HIGHLIGHT_LIMIT: usize = 64 * 1024;
+/// Up to this size, a language highlighted in full on each edit (JavaScript,
+/// TypeScript, HTML, Blade, Vue…: see `SyntaxTree::supports`) is done so on
+/// the UI thread. Measured on real files, a full highlight costs about
+/// 0.06 ms per KB of Blade and 0.1 ms per KB of JavaScript — 5 ms a keystroke
+/// for 70 KB of Blade — so past this size it moves off the UI thread, and
+/// the colours on screen move with each edit until the new ones land.
+const SYNC_HIGHLIGHT_LIMIT: usize = 16 * 1024;
 
 /// Up to this size, a language [`e_core::syntax::SyntaxTree`] supports is
 /// highlighted incrementally on the UI thread. Typing a line into a Laravel
@@ -1697,56 +1703,88 @@ const SYNC_HIGHLIGHT_LIMIT: usize = 64 * 1024;
 /// path above.
 const INCREMENTAL_HIGHLIGHT_LIMIT: usize = 128 * 1024;
 
-/// How long typing has to pause before a large file is re-highlighted. Long
-/// enough that a burst of keystrokes schedules one parse rather than dozens,
-/// short enough not to feel like the colours are lagging behind.
-const HIGHLIGHT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(120);
+/// An incremental highlight that takes longer than this, twice in a row,
+/// sends the file to the full path (see the edit handler in `buffer_ops`).
+const INCREMENTAL_TOO_SLOW: std::time::Duration = std::time::Duration::from_millis(6);
+
+/// How long typing has to pause before a file is re-highlighted off the UI
+/// thread. Long enough that a burst of keystrokes schedules one parse rather
+/// than dozens, short enough not to feel like the colours are lagging behind;
+/// longer for a file big enough that each parse takes a while.
+fn highlight_debounce(len: usize) -> std::time::Duration {
+    std::time::Duration::from_millis(if len <= 256 * 1024 { 40 } else { 120 })
+}
+
+/// How long typing has to pause before the git markers are worked out again.
+const MARKS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
 
 /// How long typing has to pause before the query-builder lint re-runs. It reads
 /// model files from disk, so it should run when the user stops, not per key.
 const LINT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// Re-highlight a large file off the UI thread, debounced.
+/// Re-highlight a file off the UI thread, debounced.
 ///
 /// `gen` is the edit this job belongs to; if `hl_gen` has moved on by the time
 /// the timer fires (or the result arrives) the work is dropped, so a slow parse
-/// can never paint colours for text the user has already changed.
-#[allow(clippy::too_many_arguments)]
+/// can never paint colours for text the user has already changed. The text is
+/// read when the timer fires, so a burst of typing copies it once.
 fn schedule_highlight(
     cx: Scope,
     gen: u64,
     hl_gen: Rc<std::cell::Cell<u64>>,
     language: Language,
-    text: String,
-    head_text: Option<String>,
     highlights: Highlights,
-    git_marks: GitMarks,
     doc: Rc<floem::views::editor::text_document::TextDocument>,
 ) {
-    floem::action::exec_after(HIGHLIGHT_DEBOUNCE, move |_| {
+    let debounce = highlight_debounce(doc.text().len());
+    floem::action::exec_after(debounce, move |_| {
         if hl_gen.get() != gen {
             return; // superseded while waiting out the debounce
         }
+        let text = doc.text().to_string();
+        let send = create_ext_action(cx, move |spans: Vec<Vec<e_core::syntax::LineSpan>>| {
+            if hl_gen.get() != gen {
+                return; // superseded while the worker was running
+            }
+            *highlights.borrow_mut() = spans;
+            doc.cache_rev().update(|r| *r += 1);
+        });
+        std::thread::spawn(move || send(highlight_lines(language, &text)));
+    });
+}
+
+/// Work out the git markers again off the UI thread, once typing pauses.
+/// Dropped, like [`schedule_highlight`], if `marks_gen` moved on — or if HEAD's
+/// copy changed meanwhile (a stage or a commit, which set their own markers).
+fn schedule_marks(
+    cx: Scope,
+    gen: u64,
+    marks_gen: Rc<std::cell::Cell<u64>>,
+    head_text: Rc<RefCell<Option<String>>>,
+    git_marks: GitMarks,
+    doc: Rc<floem::views::editor::text_document::TextDocument>,
+) {
+    floem::action::exec_after(MARKS_DEBOUNCE, move |_| {
+        if marks_gen.get() != gen {
+            return;
+        }
+        let Some(head) = head_text.borrow().clone() else {
+            return;
+        };
+        let text = doc.text().to_string();
         let send = create_ext_action(
             cx,
-            move |(spans, marks): (Vec<Vec<e_core::syntax::LineSpan>>, Option<Vec<_>>)| {
-                if hl_gen.get() != gen {
-                    return; // superseded while the worker was running
+            move |(marks, head): (Vec<Option<git::LineMark>>, String)| {
+                if marks_gen.get() != gen || head_text.borrow().as_deref() != Some(head.as_str()) {
+                    return;
                 }
-                *highlights.borrow_mut() = spans;
-                if let Some(marks) = marks {
-                    *git_marks.borrow_mut() = marks;
-                }
+                *git_marks.borrow_mut() = marks;
                 doc.cache_rev().update(|r| *r += 1);
             },
         );
         std::thread::spawn(move || {
-            let spans = highlight_lines(language, &text);
-            let marks = head_text.map(|head| {
-                let lc = text.split_inclusive('\n').count().max(1);
-                git::marks(&head, &text, lc)
-            });
-            send((spans, marks));
+            let lc = text.split_inclusive('\n').count().max(1);
+            send((git::marks(&head, &text, lc), head));
         });
     });
 }

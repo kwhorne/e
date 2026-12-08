@@ -574,6 +574,40 @@ pub fn head_text(path: &Path) -> Option<String> {
     }
 }
 
+/// Move `marks` (from [`marks`] for `old`) onto `new`, one edit later,
+/// without diffing against HEAD again: the markers after the edit stay on
+/// their lines, and the edited lines are marked changed until the markers
+/// are worked out again (off the UI thread).
+pub fn shift_marks(marks: &mut Vec<Option<LineMark>>, old: &str, new: &str) {
+    let Some([(first, c0), (old_last, c1), (new_last, nc1)]) =
+        crate::syntax::edited_lines(old, new)
+    else {
+        return;
+    };
+    let new_count = new.split_inclusive('\n').count().max(1);
+    if old_last >= marks.len() {
+        marks.resize(new_count, None);
+        return;
+    }
+    let fresh: Vec<Option<LineMark>> = if c0 == 0 && c1 == 0 && nc1 == 0 {
+        // Whole lines in or out: the line after them is as it was.
+        let mut lines = vec![Some(LineMark::Added); new_last - first];
+        let kept = marks[old_last];
+        lines.push(if old_last > first && kept.is_none() {
+            Some(LineMark::Deleted)
+        } else {
+            kept
+        });
+        lines
+    } else {
+        let mut lines = vec![Some(LineMark::Modified)];
+        lines.extend(std::iter::repeat_n(Some(LineMark::Added), new_last - first));
+        lines
+    };
+    marks.splice(first..=old_last, fresh);
+    marks.resize(new_count, None);
+}
+
 /// Compute per-line markers comparing `head` to `current`.
 /// The returned vector has one slot per line of `current`.
 pub fn marks(head: &str, current: &str, line_count: usize) -> Vec<Option<LineMark>> {

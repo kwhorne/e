@@ -1505,6 +1505,94 @@ fn edit_between(old: &str, new: &str) -> (usize, usize, usize) {
     (pre, a.len() - suf, b.len() - suf)
 }
 
+/// Move the spans highlighted for `old` (`lines`, as [`highlight_lines`]
+/// returns them) onto `new`, one edit later, without re-highlighting: lines
+/// before the edit keep theirs, lines after it keep theirs on their new line,
+/// and on the edited lines the spans before and after the edit stay with
+/// their text. What was typed takes the colour of a span it lands inside, and
+/// none otherwise. For a file re-highlighted off the UI thread, so the
+/// colours on screen stay on their text until the new ones land.
+pub fn shift_spans(lines: &mut Vec<Vec<LineSpan>>, old: &str, new: &str) {
+    let (at, old_end, new_end) = edit_between(old, new);
+    if at == old_end && at == new_end {
+        return;
+    }
+    let (ob, nb) = (line_bounds(old), line_bounds(new));
+    if lines.len() != ob.len() {
+        // Not this text's spans: keep at least one entry per line.
+        lines.resize(nb.len(), Vec::new());
+        return;
+    }
+    let (l1, n1) = (line_of(&ob, old_end), line_of(&nb, new_end));
+    // A final line removed whole ends the edit on the line before it.
+    let l0 = line_of(&ob, at).min(n1);
+    let c0 = at - ob[l0].0;
+    let c1 = old_end - ob[l1].0;
+    let nc1 = new_end - nb[n1].0;
+    // In their order on the line: where spans overlap, the later one wins.
+    let before = |s: &LineSpan| {
+        (s.start < c0).then(|| LineSpan {
+            end: s.end.min(c0),
+            ..*s
+        })
+    };
+    let after = |s: &LineSpan| {
+        (s.end > c1).then(|| LineSpan {
+            start: s.start.max(c1) - c1 + nc1,
+            end: s.end - c1 + nc1,
+            ..*s
+        })
+    };
+    let mut fresh = Vec::with_capacity(n1 - l0 + 1);
+    if l0 == l1 && l0 == n1 {
+        // One line before and after: typed into a span (a string, a
+        // comment), the text keeps that span's colour.
+        fresh.push(
+            lines[l0]
+                .iter()
+                .filter_map(|s| {
+                    if s.start < c0 && s.end > c1 {
+                        Some(LineSpan {
+                            end: s.end - c1 + nc1,
+                            ..*s
+                        })
+                    } else {
+                        before(s).or_else(|| after(s))
+                    }
+                })
+                .collect(),
+        );
+    } else if l0 == n1 {
+        // Lines joined: the first line's spans, then the last one's.
+        let mut line: Vec<LineSpan> = lines[l0].iter().filter_map(before).collect();
+        line.extend(lines[l1].iter().filter_map(after));
+        fresh.push(line);
+    } else {
+        fresh.push(lines[l0].iter().filter_map(before).collect());
+        fresh.extend(std::iter::repeat_with(Vec::new).take(n1 - l0 - 1));
+        fresh.push(lines[l1].iter().filter_map(after).collect());
+    }
+    lines.splice(l0..=l1, fresh);
+}
+
+/// Where the edit turning `old` into `new` falls, as `(line, byte column)`
+/// pairs the way [`highlight_lines`] counts lines: its start, its end in
+/// `old` and its end in `new`. `None` when they are the same text.
+pub fn edited_lines(old: &str, new: &str) -> Option<[(usize, usize); 3]> {
+    let (at, old_end, new_end) = edit_between(old, new);
+    if at == old_end && at == new_end {
+        return None;
+    }
+    let (ob, nb) = (line_bounds(old), line_bounds(new));
+    let pos = |bounds: &[(usize, usize)], byte: usize, below: usize| {
+        let line = line_of(bounds, byte).min(below);
+        (line, byte - bounds[line].0)
+    };
+    let end = pos(&nb, new_end, usize::MAX);
+    // A final line removed whole ends the edit on the line before it.
+    Some([pos(&ob, at, end.0), pos(&ob, old_end, usize::MAX), end])
+}
+
 /// Row and byte column of `byte` in `text`, as tree-sitter counts them.
 fn point_at(text: &str, byte: usize) -> tree_sitter::Point {
     let before = &text.as_bytes()[..byte];

@@ -585,6 +585,9 @@ fn first_string_range(arguments: tree_sitter::Node) -> Option<(usize, usize)> {
     None
 }
 
+/// At most about this much fragment highlighting is cached, per thread.
+const FRAGMENT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Highlight a fragment of PHP (no `<?php` tag) by wrapping it, mapping the
 /// resulting spans back into the original document at `base`.
 ///
@@ -610,8 +613,10 @@ fn fragment_spans(
 ) {
     /// A fragment: its language, its wrapping, its text.
     type Key = (Language, String, String);
+    /// The cache, and about how many bytes it holds.
+    type Cache = (HashMap<Key, Rc<Vec<Span>>>, usize);
     thread_local! {
-        static FRAGMENTS: RefCell<HashMap<Key, Rc<Vec<Span>>>> = RefCell::new(HashMap::new());
+        static FRAGMENTS: RefCell<Cache> = RefCell::new((HashMap::new(), 0));
     }
     let key = (
         language,
@@ -619,7 +624,7 @@ fn fragment_spans(
         inner.to_string(),
     );
     let spans = FRAGMENTS.with(|cell| {
-        if let Some(hit) = cell.borrow().get(&key) {
+        if let Some(hit) = cell.borrow().0.get(&key) {
             return hit.clone();
         }
         let wrapped = format!("{prefix}{inner}{suffix}");
@@ -631,11 +636,17 @@ fn fragment_spans(
                 .map(|(s, e, k)| (s - prefix.len(), e.min(end) - prefix.len(), k))
                 .collect(),
         );
-        let mut cache = cell.borrow_mut();
-        // Bounded: a big edit session shouldn't grow it without limit.
-        if cache.len() >= 4096 {
+        let (cache, bytes) = &mut *cell.borrow_mut();
+        // Bounded, in entries and in bytes: the thread that highlights off
+        // the UI thread lives as long as the app, and each keystroke in a
+        // big `@php` block (or after a `{{` not yet closed, whose fragment
+        // runs to the next `}}`) adds a fragment as big.
+        let size = key.1.len() + key.2.len() + spans.len() * std::mem::size_of::<Span>();
+        if cache.len() >= 4096 || *bytes + size > FRAGMENT_CACHE_BYTES {
             cache.clear();
+            *bytes = 0;
         }
+        *bytes += size;
         cache.insert(key, spans.clone());
         spans
     });

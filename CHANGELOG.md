@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Colouring off the UI thread no longer costs twice the CPU.** Each
+  re-colouring started a thread of its own, which first had to build the
+  language's queries — 25 ms for a 47 KB Blade view that then takes 6 ms
+  to colour. It now runs on one thread kept for the purpose, one job at a
+  time, skipping any a later keystroke has made stale. Typing the same line,
+  CPU per keystroke: Blade 32 → 17 ms, JavaScript 21 → 14 ms, about where
+  0.34.2 was, with the UI thread as light as in 0.35.0. The colours land
+  sooner after typing stops, too.
+- **An ordinary PHP file no longer drops to full re-colouring.** Two slow
+  keystrokes in a row sent a file there for good, and closing a statement in
+  100 KB of PHP is three (14, 9 and 7 ms); so did deleting everything and
+  undoing it. Now it takes five of the last six keystrokes, and big edits —
+  a paste, an undo of one — aren't counted. A file that's slow on every
+  keystroke still moves, after five instead of two. In that PHP file, CPU
+  per keystroke went from 27 ms back to 11.
+- **The cache of highlighted Blade and Vue fragments is bounded in size**,
+  not just in number: on the long-lived colouring thread, typing in a big
+  `@php` block could otherwise keep thousands of large fragments.
+
 ## [0.35.0] - 2026-12-09
 
 ### Changed

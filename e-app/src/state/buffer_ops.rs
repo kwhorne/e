@@ -771,10 +771,12 @@ impl AppState {
             // Generation of the newest scheduled background highlight. Bumped on
             // every edit so a job that finishes after a later keystroke is dropped
             // instead of painting stale colours.
-            let hl_gen: Rc<std::cell::Cell<u64>> = Rc::new(std::cell::Cell::new(0));
+            // Atomic, so a job still waiting for the highlight thread can see
+            // it has been superseded.
+            let hl_gen: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
             let marks_gen: Rc<std::cell::Cell<u64>> = Rc::new(std::cell::Cell::new(0));
-            // Incremental updates in a row that took too long (see below).
-            let slow_updates = std::cell::Cell::new(0u8);
+            // How the latest incremental updates went (see below).
+            let slow_updates = std::cell::Cell::new(SlowUpdates::default());
             let syntax = syntax.clone();
             doc.clone().add_on_update(move |update| {
                 let started = perf_log().then(std::time::Instant::now);
@@ -849,26 +851,29 @@ impl AppState {
                 } else if incremental {
                     // Supersede any background highlight still running from
                     // when this file was larger.
-                    hl_gen.set(hl_gen.get() + 1);
+                    hl_gen.fetch_add(1, Ordering::Relaxed);
                     let started = std::time::Instant::now();
                     if let Some(tree) = syntax.borrow_mut().as_mut() {
                         tree.update(text, &mut highlights.borrow_mut());
                     }
                     // Re-highlighting whole lines is slow where a line is the
                     // whole file (100 KB of minified JSON: 10 ms a keystroke),
-                    // and error recovery where nothing parses. Slow twice in
-                    // a row, the file goes over to the full path for good,
-                    // which keeps the UI thread out of it past 16 KB.
-                    if started.elapsed() > INCREMENTAL_TOO_SLOW {
-                        slow_updates.set(slow_updates.get() + 1);
-                        if slow_updates.get() >= 2 {
+                    // and error recovery where nothing parses. Slow on most
+                    // keystrokes, the file goes over to the full path for
+                    // good, which keeps the UI thread out of it past 16 KB. A
+                    // big edit is slow anyway, and says nothing either way.
+                    let small = update
+                        .old_text()
+                        .is_some_and(|old| old.len().abs_diff(text.len()) <= SMALL_EDIT);
+                    if small {
+                        let mut slow = slow_updates.get();
+                        if slow.record(started.elapsed() > INCREMENTAL_TOO_SLOW) {
                             syntax.borrow_mut().take();
                         }
-                    } else {
-                        slow_updates.set(0);
+                        slow_updates.set(slow);
                     }
                 } else if text.len() <= SYNC_HIGHLIGHT_LIMIT {
-                    hl_gen.set(hl_gen.get() + 1);
+                    hl_gen.fetch_add(1, Ordering::Relaxed);
                     *highlights.borrow_mut() = highlight_lines(language, text);
                 } else {
                     // Too expensive to keep inline — see SYNC_HIGHLIGHT_LIMIT.
@@ -877,8 +882,7 @@ impl AppState {
                     if let Some(old) = old_text() {
                         e_core::syntax::shift_spans(&mut highlights.borrow_mut(), &old, text);
                     }
-                    let gen = hl_gen.get() + 1;
-                    hl_gen.set(gen);
+                    let gen = hl_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     schedule_highlight(
                         app.cx,
                         gen,

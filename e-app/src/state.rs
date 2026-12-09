@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -1703,9 +1704,36 @@ const SYNC_HIGHLIGHT_LIMIT: usize = 16 * 1024;
 /// path above.
 const INCREMENTAL_HIGHLIGHT_LIMIT: usize = 128 * 1024;
 
-/// An incremental highlight that takes longer than this, twice in a row,
-/// sends the file to the full path (see the edit handler in `buffer_ops`).
+/// An incremental highlight that takes longer than this is slow; slow most of
+/// the time, it sends the file to the full path (see [`SlowUpdates`]).
 const INCREMENTAL_TOO_SLOW: std::time::Duration = std::time::Duration::from_millis(6);
+
+/// The last few incremental highlights of a file, slow or not — for telling a
+/// file where every keystroke is slow (100 KB of minified JSON, or PHP where
+/// nothing parses: 10–45 ms each) from one where a keystroke now and then is
+/// (closing a statement in 100 KB of PHP re-highlights what follows it: 14,
+/// 9 and 7 ms for three keys, then back to 1). Only the first is better off
+/// highlighted in full, off the UI thread.
+#[derive(Clone, Copy, Default)]
+struct SlowUpdates(u8);
+
+impl SlowUpdates {
+    /// How many of the latest updates count, and how many of them have to
+    /// have been slow.
+    const WINDOW: u32 = 6;
+    const SLOW: u32 = 5;
+
+    /// Count an update in; true when the file should go to the full path.
+    fn record(&mut self, slow: bool) -> bool {
+        self.0 = ((self.0 << 1) | slow as u8) & ((1 << Self::WINDOW) - 1);
+        self.0.count_ones() >= Self::SLOW
+    }
+}
+
+/// An edit that changes more than this many bytes (a paste, an undo of one,
+/// deleting a selection) is expected to take a while to highlight, and isn't
+/// counted for [`SlowUpdates`].
+const SMALL_EDIT: usize = 64;
 
 /// How long typing has to pause before a file is re-highlighted off the UI
 /// thread. Long enough that a burst of keystrokes schedules one parse rather
@@ -1725,32 +1753,73 @@ const LINT_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300)
 /// Re-highlight a file off the UI thread, debounced.
 ///
 /// `gen` is the edit this job belongs to; if `hl_gen` has moved on by the time
-/// the timer fires (or the result arrives) the work is dropped, so a slow parse
-/// can never paint colours for text the user has already changed. The text is
-/// read when the timer fires, so a burst of typing copies it once.
+/// the timer fires, the job starts or the result arrives, the work is dropped,
+/// so a slow parse can never paint colours for text the user has already
+/// changed. The text is read when the timer fires, so a burst of typing copies
+/// it once.
 fn schedule_highlight(
     cx: Scope,
     gen: u64,
-    hl_gen: Rc<std::cell::Cell<u64>>,
+    hl_gen: Arc<AtomicU64>,
     language: Language,
     highlights: Highlights,
     doc: Rc<floem::views::editor::text_document::TextDocument>,
 ) {
     let debounce = highlight_debounce(doc.text().len());
     floem::action::exec_after(debounce, move |_| {
-        if hl_gen.get() != gen {
+        if hl_gen.load(Ordering::Relaxed) != gen {
             return; // superseded while waiting out the debounce
         }
         let text = doc.text().to_string();
-        let send = create_ext_action(cx, move |spans: Vec<Vec<e_core::syntax::LineSpan>>| {
-            if hl_gen.get() != gen {
-                return; // superseded while the worker was running
-            }
-            *highlights.borrow_mut() = spans;
-            doc.cache_rev().update(|r| *r += 1);
-        });
-        std::thread::spawn(move || send(highlight_lines(language, &text)));
+        let current = hl_gen.clone();
+        let send = create_ext_action(
+            cx,
+            move |spans: Option<Vec<Vec<e_core::syntax::LineSpan>>>| {
+                let Some(spans) = spans else { return };
+                if hl_gen.load(Ordering::Relaxed) != gen {
+                    return; // superseded while the worker was running
+                }
+                *highlights.borrow_mut() = spans;
+                doc.cache_rev().update(|r| *r += 1);
+            },
+        );
+        on_highlight_thread(Box::new(move || {
+            // Superseded while waiting its turn: skipped, but still answered
+            // (with nothing), which lets the UI side clean up after itself.
+            let fresh = current.load(Ordering::Relaxed) == gen;
+            send(fresh.then(|| highlight_lines(language, &text)));
+        }));
     });
+}
+
+/// Work for [`on_highlight_thread`].
+type HighlightJob = Box<dyn FnOnce() + Send>;
+
+/// Run `job` on the thread that highlights files off the UI thread: one, kept
+/// for the app's life. Highlighting builds each grammar's queries once per
+/// thread, and that costs more than the highlighting: on a new thread a 47 KB
+/// Blade file took 25 ms against 6 ms on one that had them, 104 KB of PHP 33
+/// against 14. One job at a time, too, so a burst of edits can't pile up
+/// parses side by side.
+fn on_highlight_thread(job: HighlightJob) {
+    static WORKER: std::sync::OnceLock<Sender<HighlightJob>> = std::sync::OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = channel::<HighlightJob>();
+        // If the thread can't start, `rx` is gone and every send below fails
+        // over to a thread of its own.
+        let _ = std::thread::Builder::new()
+            .name("e-highlight".into())
+            .spawn(move || {
+                for job in rx {
+                    // A job that panics leaves the thread for the next one.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            });
+        tx
+    });
+    if let Err(std::sync::mpsc::SendError(job)) = tx.send(job) {
+        std::thread::spawn(job);
+    }
 }
 
 /// Work out the git markers again off the UI thread, once typing pauses.
@@ -2778,6 +2847,36 @@ pub(crate) fn word_start(text: &str, offset: usize) -> usize {
         }
     }
     start
+}
+
+#[cfg(test)]
+mod slow_update_tests {
+    use super::SlowUpdates;
+
+    fn trips(updates: &[bool]) -> Option<usize> {
+        let mut s = SlowUpdates::default();
+        updates.iter().position(|&slow| s.record(slow))
+    }
+
+    #[test]
+    fn a_file_slow_on_every_keystroke_goes_to_the_full_path() {
+        assert_eq!(trips(&[true; 10]), Some(4));
+    }
+
+    #[test]
+    fn a_slow_keystroke_now_and_then_does_not() {
+        // Closing a statement in a big PHP file: a few slow, then fast
+        // again — over and over.
+        let typing: Vec<bool> = [true, true, true, false, false, false].repeat(20);
+        assert_eq!(trips(&typing), None);
+        assert_eq!(trips(&[true, true, true, true, false, false, true]), None);
+        assert_eq!(trips(&[true, false].repeat(20)), None);
+    }
+
+    #[test]
+    fn mostly_slow_is_slow() {
+        assert_eq!(trips(&[true, true, false, true, true, true]), Some(5));
+    }
 }
 
 #[cfg(test)]

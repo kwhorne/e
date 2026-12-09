@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Markdown is coloured in the editor.** Headings in bold, `**strong**` bold
+  and `*emphasis*` italic, code spans, links, list bullets, task boxes,
+  quotes, tables and raw HTML; fenced code blocks in the language their fence
+  names (` ```php ` with or without `<?php`, ` ```blade `, ` ```rust `,
+  ` ```go `, …), also inside lists and quotes.
+- **A Preview on/off switch** at the right of the breadcrumb bar for Markdown
+  files, beside `⌘⇧M`. The preview now colours fenced code in its language,
+  strikes `~~text~~` through instead of slanting it, keeps the full stop after
+  an inline image with its sentence, and shows HTML `<img>` tags (a README's
+  centred logo) at the width they ask for.
+- **Indentation per file.** Enter, Tab and `⌘]` insert what the file uses:
+  the `.editorconfig`'s `indent_style`/`indent_size`, else what the content
+  already has, else the language's convention (tabs for Go), else `tab_width`
+  spaces. The status bar shows it (`Tabs`, `Spaces: 2`) instead of always the
+  setting.
+
+### Fixed
+
+- **Go: function names, calls and methods are coloured as functions.**
+  `handler`, `make`, `s.Find()` and `fmt.Println` came out as plain variables
+  and properties, as the catch-all patterns at the end of Go's query painted
+  over the specific ones. The same for calls through struct fields in C/C++.
+- **Go: Enter after `{` in a tab-indented file no longer mixes in spaces**
+  (it added four spaces after the tabs).
+- **`Esc` no longer closes the Markdown preview**; it is a pane, turned off by
+  its switch or `⌘⇧M`.
+
 ## [0.35.1] - 2026-12-09
 
 ### Fixed

@@ -503,7 +503,7 @@ pub fn number() -> Color {
 pub fn syntax_color_in(p: &Palette, kind: HighlightKind) -> Option<Color> {
     use HighlightKind::*;
     Some(match kind {
-        Keyword => p.keyword,
+        Keyword | Heading => p.keyword,
         Function | Constructor => p.function,
         Type => p.type_,
         String => p.string,
@@ -515,7 +515,7 @@ pub fn syntax_color_in(p: &Palette, kind: HighlightKind) -> Option<Color> {
         Attribute => p.attribute,
         Label | Tag => p.tag,
         Punctuation => p.fg_dim,
-        Variable => return None,
+        Variable | Strong | Emphasis => return None,
     })
 }
 

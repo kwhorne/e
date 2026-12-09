@@ -39,6 +39,20 @@ fn code_color() -> Color {
     theme::number()
 }
 
+/// A span's text as drawn. Text has no strikethrough attribute, so struck
+/// text carries U+0336 (combining long stroke overlay) after each character.
+fn shown(sp: &Span) -> std::borrow::Cow<'_, str> {
+    if sp.strike && !sp.code {
+        sp.text
+            .chars()
+            .flat_map(|c| [c, '\u{0336}'])
+            .collect::<String>()
+            .into()
+    } else {
+        sp.text.as_str().into()
+    }
+}
+
 fn layout(spans: &[Span], size: f32, base_bold: bool) -> TextLayout {
     let sans: Vec<FamilyOwned> = FamilyOwned::parse_list("sans-serif").collect();
     let mono: Vec<FamilyOwned> = FamilyOwned::parse_list(&theme::mono_family()).collect();
@@ -56,7 +70,7 @@ fn layout(spans: &[Span], size: f32, base_bold: bool) -> TextLayout {
     let mut styled: Vec<(Range<usize>, Attrs)> = Vec::new();
     for sp in spans {
         let start = text.len();
-        text.push_str(&sp.text);
+        text.push_str(&shown(sp));
         let mut a = Attrs::new()
             .font_size(size)
             .line_height(LineHeightValue::Normal(1.45));
@@ -75,7 +89,7 @@ fn layout(spans: &[Span], size: f32, base_bold: bool) -> TextLayout {
         if sp.bold || base_bold {
             a = a.weight(Weight::BOLD);
         }
-        if sp.italic || sp.strike {
+        if sp.italic {
             a = a.style(TextStyle::Italic);
         }
         styled.push((start..text.len(), a));
@@ -94,7 +108,7 @@ fn layout(spans: &[Span], size: f32, base_bold: bool) -> TextLayout {
 fn href_at(spans: &[Span], offset: usize) -> Option<String> {
     let mut pos = 0;
     for sp in spans {
-        let end = pos + sp.text.len();
+        let end = pos + shown(sp).len();
         if offset >= pos && offset < end {
             return sp.href.clone();
         }
@@ -162,7 +176,7 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
                 .style(move |s| s.width_full().padding_left(indent))
                 .into_any()
         }
-        Block::Code(code) => code_block(code),
+        Block::Code { language, code } => code_block(language, code),
         Block::Rule => empty()
             .style(|s| {
                 s.width_full()
@@ -172,13 +186,15 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
             })
             .into_any(),
         Block::Table { header, rows } => table(header, rows, &ctx),
-        Block::Image { src, alt } => image(&src, &alt, &ctx),
+        Block::Image { src, alt, width } => image(&src, &alt, width, &ctx),
     }
 }
 
-/// A fenced code block in the code font, with a Copy button.
-fn code_block(code: String) -> AnyView {
+/// A fenced code block in the code font, coloured in the fence's language,
+/// with a Copy button.
+fn code_block(language: Language, code: String) -> AnyView {
     let body = code.clone();
+    let highlights = e_core::syntax::highlight_lines(language, &code);
     let code_text = rich_text(move || {
         let mono: Vec<FamilyOwned> = FamilyOwned::parse_list(&theme::mono_family()).collect();
         let attrs = Attrs::new()
@@ -186,8 +202,20 @@ fn code_block(code: String) -> AnyView {
             .font_size(13.0)
             .line_height(LineHeightValue::Normal(1.4))
             .color(theme::fg());
+        let mut list = AttrsList::new(attrs.clone());
+        let palette = theme::palette();
+        let mut line_start = 0;
+        for (line, spans) in body.split('\n').zip(&highlights) {
+            for sp in spans {
+                if let Some(color) = theme::syntax_color_in(&palette, sp.kind) {
+                    let range = line_start + sp.start..line_start + sp.end;
+                    list.add_span(range, attrs.clone().color(color));
+                }
+            }
+            line_start += line.len() + 1;
+        }
         let mut tl = TextLayout::new();
-        tl.set_text(&body, AttrsList::new(attrs), None);
+        tl.set_text(&body, list, None);
         tl
     })
     .selectable()
@@ -284,7 +312,7 @@ fn table(header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>>, ctx: &Ctx) -> AnyVie
 
 /// A local image, scaled to the column; a remote one or a missing file shows
 /// its alt text and where it was meant to come from.
-fn image(src: &str, alt: &str, ctx: &Ctx) -> AnyView {
+fn image(src: &str, alt: &str, width: Option<u32>, ctx: &Ctx) -> AnyView {
     let placeholder = |why: &str| -> AnyView {
         let text = if alt.is_empty() {
             format!("🖼 {src}  ({why})")
@@ -318,7 +346,19 @@ fn image(src: &str, alt: &str, ctx: &Ctx) -> AnyView {
     };
     let caption = alt.to_string();
     let has_caption = !caption.is_empty();
-    let picture = img(move || bytes.clone()).style(|s| s.max_width(Pct(100.0)));
+    // `<img width="120">`: that wide, and as tall as the picture's own
+    // proportions make it (a width alone would stretch it).
+    let size = width.zip(pixel_size(&bytes)).map(|(w, (pw, ph))| {
+        let w = w as f64;
+        (w, w * ph as f64 / pw.max(1) as f64)
+    });
+    let picture = img(move || bytes.clone()).style(move |s| {
+        let s = s.max_width(Pct(100.0));
+        match size {
+            Some((w, h)) => s.width(w).height(h),
+            None => s,
+        }
+    });
     let cap = label(move || caption.clone()).style(move |s| {
         let s = s.font_size(11.5).color(theme::fg_dim()).margin_top(4.0);
         if has_caption {
@@ -330,6 +370,19 @@ fn image(src: &str, alt: &str, ctx: &Ctx) -> AnyView {
     stack((picture, cap))
         .style(|s| s.flex_col().width_full().items_start())
         .into_any()
+}
+
+/// A PNG's or GIF's size in pixels, from its header.
+fn pixel_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 {
+        let be = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+        return Some((be(16), be(20)));
+    }
+    if bytes.starts_with(b"GIF8") && bytes.len() >= 10 {
+        let le = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]) as u32;
+        return Some((le(6), le(8)));
+    }
+    None
 }
 
 /// Render an arbitrary Markdown string as a *selectable* column of rich block
@@ -508,4 +561,18 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
             s.hide()
         }
     })
+}
+
+#[cfg(test)]
+mod pixel_size_tests {
+    #[test]
+    fn reads_png_and_gif_headers() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(512u32.to_be_bytes());
+        png.extend(256u32.to_be_bytes());
+        assert_eq!(super::pixel_size(&png), Some((512, 256)));
+        let gif = b"GIF89a\x40\x01\xf0\x00";
+        assert_eq!(super::pixel_size(gif), Some((320, 240)));
+        assert_eq!(super::pixel_size(b"<svg"), None);
+    }
 }

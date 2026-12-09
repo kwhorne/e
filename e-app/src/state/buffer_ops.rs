@@ -1,6 +1,8 @@
 //! Buffers: new and save-as, opening and closing, tabs and the session, the split, saving, and changes on disk.
 
 use super::*;
+use floem::views::editor::core::indent::{auto_detect_indent_style, IndentStyle};
+use floem::views::editor::core::xi_rope::Rope;
 
 impl AppState {
     // ---- External file changes -----------------------------------------
@@ -136,6 +138,12 @@ impl AppState {
             Rc::new(RefCell::new(highlight_lines(Language::PlainText, &initial)));
         let doc = Rc::new(TextDocument::new(self.cx, initial.clone()));
         doc.auto_indent.set(true);
+        doc.set_indent_style(indent_for(
+            &Default::default(),
+            Language::PlainText,
+            &initial,
+            self.settings.get_untracked().tab_width,
+        ));
         let dirty = RwSignal::new(!initial.is_empty());
         let undo = Rc::new(RefCell::new(e_core::undotree::UndoTree::new(&initial)));
         let undo_nav = Rc::new(std::cell::Cell::new(false));
@@ -958,6 +966,12 @@ impl AppState {
             .effective_tab_width()
             .unwrap_or_else(|| self.settings.get_untracked().tab_width)
             .clamp(1, 16);
+        doc.set_indent_style(indent_for(
+            &ec,
+            language,
+            &content,
+            self.settings.get_untracked().tab_width,
+        ));
         let buf = Buffer {
             id,
             file,
@@ -1266,4 +1280,90 @@ fn line_ending_of(text: &str) -> &'static str {
 fn perf_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("E_PERF").is_ok_and(|v| v == "1" || v == "true"))
+}
+
+/// What one level of indentation is in a file just opened: what its
+/// EditorConfig says; else what its content already uses; else its language's
+/// convention (Go is indented with tabs, by `gofmt`); else the `tab_width`
+/// setting's worth of spaces.
+pub(crate) fn indent_for(
+    ec: &e_core::editorconfig::EditorConfig,
+    language: Language,
+    content: &str,
+    tab_width: usize,
+) -> IndentStyle {
+    use e_core::editorconfig::IndentStyle as Ec;
+    let spaces = |n: usize| IndentStyle::Spaces(n.clamp(1, 8) as u8);
+    match ec.indent_style {
+        Some(Ec::Tab) => return IndentStyle::Tabs,
+        Some(Ec::Space) => return spaces(ec.indent_size.or(ec.tab_width).unwrap_or(tab_width)),
+        None => {}
+    }
+    if let Some(found) = auto_detect_indent_style(&Rope::from(content)) {
+        return found;
+    }
+    match language {
+        Language::Go => IndentStyle::Tabs,
+        _ => spaces(ec.indent_size.unwrap_or(tab_width)),
+    }
+}
+
+#[cfg(test)]
+mod indent_tests {
+    use super::*;
+    use e_core::editorconfig::{EditorConfig, IndentStyle as Ec};
+
+    #[test]
+    fn editorconfig_beats_content_and_language() {
+        let tabs = EditorConfig {
+            indent_style: Some(Ec::Tab),
+            ..Default::default()
+        };
+        let src = "fn a() {\n  b();\n}\n";
+        assert_eq!(indent_for(&tabs, Language::Rust, src, 4), IndentStyle::Tabs);
+        let two = EditorConfig {
+            indent_style: Some(Ec::Space),
+            indent_size: Some(2),
+            ..Default::default()
+        };
+        let go = "func a() {\n\tb()\n}\n";
+        assert_eq!(
+            indent_for(&two, Language::Go, go, 4),
+            IndentStyle::Spaces(2)
+        );
+    }
+
+    #[test]
+    fn content_beats_language_and_setting() {
+        let none = EditorConfig::default();
+        let go = "package main\n\nfunc a() {\n\tif x {\n\t\tb()\n\t}\n}\n";
+        assert_eq!(indent_for(&none, Language::Go, go, 4), IndentStyle::Tabs);
+        let php = "<?php\nclass A\n{\n  public function b()\n  {\n    return 1;\n  }\n}\n";
+        assert_eq!(
+            indent_for(&none, Language::Php, php, 4),
+            IndentStyle::Spaces(2)
+        );
+        let tabbed_php = "<?php\nif ($a) {\n\tb();\n}\n";
+        assert_eq!(
+            indent_for(&none, Language::Php, tabbed_php, 4),
+            IndentStyle::Tabs
+        );
+    }
+
+    #[test]
+    fn nothing_to_go_on_falls_back_to_language_then_setting() {
+        let none = EditorConfig::default();
+        assert_eq!(
+            indent_for(&none, Language::Go, "package main\n", 4),
+            IndentStyle::Tabs
+        );
+        assert_eq!(
+            indent_for(&none, Language::Rust, "", 2),
+            IndentStyle::Spaces(2)
+        );
+        assert_eq!(
+            indent_for(&none, Language::Php, "", 4),
+            IndentStyle::Spaces(4)
+        );
+    }
 }

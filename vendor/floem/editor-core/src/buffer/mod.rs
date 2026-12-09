@@ -238,6 +238,12 @@ impl Buffer {
         self.indent_style
     }
 
+    /// (e) Set what one level of indentation is (what Enter, Tab and
+    /// indent/outdent insert), as the file's EditorConfig or content says.
+    pub fn set_indent_style(&mut self, indent_style: IndentStyle) {
+        self.indent_style = indent_style;
+    }
+
     // TODO: users of this function should often be using Styling::indent_style instead!
     pub fn indent_unit(&self) -> &'static str {
         self.indent_style.as_str()

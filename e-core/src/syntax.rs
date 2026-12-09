@@ -33,6 +33,12 @@ pub enum HighlightKind {
     Label,
     Tag,
     Escape,
+    /// A Markdown heading: bold, in the keyword colour.
+    Heading,
+    /// Markdown `**strong**`: bold, in the text colour.
+    Strong,
+    /// Markdown `*emphasis*`: italic, in the text colour.
+    Emphasis,
 }
 
 /// The capture names we recognise, in priority order. The index of each name
@@ -158,24 +164,24 @@ fn grammar(language: Language) -> Option<Grammar> {
         ),
         Language::Go => (
             tree_sitter_go::LANGUAGE.into(),
-            tree_sitter_go::HIGHLIGHTS_QUERY.into(),
+            generic_first(tree_sitter_go::HIGHLIGHTS_QUERY),
             String::new(),
             String::new(),
         ),
         Language::C => (
             tree_sitter_c::LANGUAGE.into(),
-            tree_sitter_c::HIGHLIGHT_QUERY.into(),
+            generic_first(tree_sitter_c::HIGHLIGHT_QUERY),
             String::new(),
             String::new(),
         ),
         // C++'s queries only add to C's.
         Language::Cpp => (
             tree_sitter_cpp::LANGUAGE.into(),
-            format!(
+            generic_first(&format!(
                 "{}\n{}",
                 tree_sitter_c::HIGHLIGHT_QUERY,
                 tree_sitter_cpp::HIGHLIGHT_QUERY
-            ),
+            )),
             String::new(),
             String::new(),
         ),
@@ -210,6 +216,57 @@ fn grammar(language: Language) -> Option<Grammar> {
     Some(g)
 }
 
+/// Move a query's catch-all patterns — a bare node with one capture, like
+/// `(identifier) @variable` — ahead of everything else.
+///
+/// Where several patterns capture the same node, the last one wins (in
+/// `tree-sitter-highlight` and in [`SyntaxTree`] alike). Go's and C's queries
+/// are written the other way round, specific patterns first, so without this
+/// `(identifier) @variable` would repaint every function name and call. A bare
+/// one-node pattern is never more specific than another pattern on that node,
+/// so putting them first can only let the specific ones through.
+fn generic_first(query: &str) -> String {
+    let (mut generic, mut rest) = (String::new(), String::new());
+    let mut depth = 0i32;
+    for line in query.lines() {
+        let top_level = depth == 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        for c in line.chars() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if in_string => escaped = true,
+                '"' => in_string = !in_string,
+                ';' if !in_string => break,
+                '(' | '[' if !in_string => depth += 1,
+                ')' | ']' if !in_string => depth -= 1,
+                _ => {}
+            }
+        }
+        let bare = top_level && depth == 0 && is_bare_capture(line);
+        let out = if bare { &mut generic } else { &mut rest };
+        out.push_str(line);
+        out.push('\n');
+    }
+    generic + &rest
+}
+
+/// `(node_kind) @capture` and nothing else on the line.
+fn is_bare_capture(line: &str) -> bool {
+    let Some(inner) = line.strip_prefix('(') else {
+        return false;
+    };
+    let Some((node, capture)) = inner.split_once(") @") else {
+        return false;
+    };
+    !node.is_empty()
+        && node.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        && !capture.is_empty()
+        && capture
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'.' || b == b'_')
+}
+
 fn build_config(language: Language) -> Option<HighlightConfiguration> {
     let (lang_fn, highlights, injections, locals) = grammar(language)?;
     let mut config =
@@ -242,7 +299,16 @@ pub fn highlight_lines(language: Language, text: &str) -> Vec<Vec<LineSpan>> {
     let line_bounds = line_bounds(text);
     let mut lines: Vec<Vec<LineSpan>> = vec![Vec::new(); line_bounds.len()];
 
-    let spans = match language {
+    for (start, end, kind) in spans_for(language, text) {
+        push_span(&line_bounds, &mut lines, start, end, kind);
+    }
+    lines
+}
+
+/// Flat, non-overlapping (start, end, kind) byte spans for a whole document.
+fn spans_for(language: Language, text: &str) -> Vec<Span> {
+    match language {
+        Language::Markdown => markdown_spans(text),
         Language::Blade => blade_spans(text),
         Language::Html | Language::Vue => {
             let mut over = embedded_spans(text, language == Language::Vue);
@@ -254,11 +320,189 @@ pub fn highlight_lines(language: Language, text: &str) -> Vec<Vec<LineSpan>> {
         // Standalone SQL (the database console) uses the SQL grammar directly.
         Language::Sql => sql_spans(text),
         _ => ts_spans(language, text),
-    };
-    for (start, end, kind) in spans {
-        push_span(&line_bounds, &mut lines, start, end, kind);
     }
-    lines
+}
+
+// ---- Markdown ------------------------------------------------------------------
+
+/// Markdown, coloured from pulldown-cmark's parse (GitHub's dialect, as the
+/// preview reads it). Built in layers, each painted over the one before:
+///   1. block quotes;
+///   2. headings, table headers, rules, code blocks (their fences) and HTML;
+///   3. markers: list bullets and numbers, table pipes, a link's `](url)`;
+///   4. inline styles, which nest: emphasis, strong, strikethrough, inline
+///      code, link text, task boxes;
+///   5. the contents of fenced code blocks, in the fence's own language.
+fn markdown_spans(text: &str) -> Vec<Span> {
+    use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+    use HighlightKind as K;
+
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let (mut quotes, mut blocks, mut marks, mut code) = (vec![], vec![], vec![], vec![]);
+    let mut inline = SpanStack::default();
+    let (mut quote_depth, mut link_depth) = (0usize, 0usize);
+    // The open code block: its language and the pieces of text it holds (a
+    // block inside a list or quote has its indentation or `>` taken out).
+    let mut fence: Option<(Language, Vec<std::ops::Range<usize>>)> = None;
+
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::BlockQuote(_)) => {
+                if quote_depth == 0 {
+                    quotes.push((range.start, range.end, K::Comment));
+                }
+                quote_depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => quote_depth = quote_depth.saturating_sub(1),
+            Event::Start(Tag::Heading { .. }) => blocks.push((range.start, range.end, K::Heading)),
+            Event::Start(Tag::TableHead) => blocks.push((range.start, range.end, K::Strong)),
+            Event::Start(Tag::Table(_)) => table_marks(text, range, &mut marks),
+            Event::Rule => blocks.push((range.start, range.end, K::Punctuation)),
+            Event::Start(Tag::MetadataBlock(_)) => {
+                blocks.push((range.start, range.end, K::Comment))
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                blocks.push((range.start, range.end, K::Punctuation));
+                let language = match kind {
+                    CodeBlockKind::Fenced(info) => Language::from_fence(&info),
+                    CodeBlockKind::Indented => Language::PlainText,
+                };
+                fence = Some((language, Vec::new()));
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some((language, pieces)) = fence.take() {
+                    code.extend(code_block_spans(text, language, &pieces));
+                }
+            }
+            Event::Text(_) if fence.is_some() => {
+                if let Some((_, pieces)) = fence.as_mut() {
+                    pieces.push(range);
+                }
+            }
+            Event::Html(_) | Event::InlineHtml(_) => {
+                let html = &text[range.clone()];
+                blocks.extend(
+                    ts_spans(Language::Html, html)
+                        .into_iter()
+                        .map(|(s, e, k)| (s + range.start, e + range.start, k)),
+                );
+            }
+            Event::Start(Tag::Item) => {
+                let line = &text[range.clone()];
+                let marker = line.find(|c: char| c.is_whitespace()).unwrap_or(line.len());
+                marks.push((range.start, range.start + marker, K::Operator));
+            }
+            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+                if link_depth == 0 {
+                    marks.push((range.start, range.end, K::Punctuation));
+                }
+                link_depth += 1;
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => link_depth = link_depth.saturating_sub(1),
+            Event::Start(Tag::Emphasis) => inline.open(range, Some(K::Emphasis)),
+            Event::Start(Tag::Strong) => inline.open(range, Some(K::Strong)),
+            Event::Start(Tag::Strikethrough) => inline.open(range, Some(K::Comment)),
+            Event::Code(_) => inline.open(range, Some(K::String)),
+            Event::TaskListMarker(_) => inline.open(range, Some(K::Keyword)),
+            Event::Text(_) if link_depth > 0 => inline.open(range, Some(K::Function)),
+            _ => {}
+        }
+    }
+
+    let mut spans = merge_spans(quotes, blocks);
+    spans = merge_spans(spans, marks);
+    spans = merge_spans(spans, inline.finish());
+    merge_spans(spans, code)
+}
+
+/// A table's pipes, and its `|---|:--:|` delimiter row, as punctuation.
+fn table_marks(text: &str, range: std::ops::Range<usize>, out: &mut Vec<Span>) {
+    let mut at = range.start;
+    for line in text[range].split_inclusive('\n') {
+        let body = line.trim_end();
+        if !body.is_empty()
+            && body
+                .chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+        {
+            out.push((at, at + body.len(), HighlightKind::Punctuation));
+        } else {
+            let bytes = body.as_bytes();
+            let mut in_code = false;
+            for (i, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'`' => in_code = !in_code,
+                    b'|' if !in_code && (i == 0 || bytes[i - 1] != b'\\') => {
+                        out.push((at + i, at + i + 1, HighlightKind::Punctuation))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        at += line.len();
+    }
+}
+
+/// A code block's contents highlighted in its own language. `pieces` are the
+/// byte ranges of `text` the block is made of; the code is their
+/// concatenation, and each span is mapped back onto the pieces it covers.
+fn code_block_spans(
+    text: &str,
+    language: Language,
+    pieces: &[std::ops::Range<usize>],
+) -> Vec<Span> {
+    if pieces.is_empty() || matches!(language, Language::PlainText | Language::Markdown) {
+        return Vec::new();
+    }
+    let mut code = String::new();
+    for p in pieces {
+        code.push_str(&text[p.clone()]);
+    }
+    // A PHP snippet in a README rarely opens with `<?php`; without it the
+    // grammar reads everything as inline HTML.
+    let prefix = if language == Language::Php && !code.trim_start().starts_with("<?") {
+        "<?php "
+    } else {
+        ""
+    };
+    let spans = if prefix.is_empty() {
+        spans_for(language, &code)
+    } else {
+        spans_for(language, &format!("{prefix}{code}"))
+    };
+
+    // Map code offsets back onto the document.
+    let mut starts = Vec::with_capacity(pieces.len());
+    let mut acc = 0;
+    for p in pieces {
+        starts.push(acc);
+        acc += p.len();
+    }
+    let mut out = Vec::new();
+    for (s, e, kind) in spans {
+        let (s, e) = (
+            s.saturating_sub(prefix.len()),
+            e.saturating_sub(prefix.len()),
+        );
+        if e <= s {
+            continue;
+        }
+        let first = starts.partition_point(|&st| st <= s).saturating_sub(1);
+        for (i, p) in pieces.iter().enumerate().skip(first) {
+            let (ps, pe) = (starts[i], starts[i] + p.len());
+            if ps >= e {
+                break;
+            }
+            let (a, b) = (s.max(ps), e.min(pe));
+            if b > a {
+                out.push((p.start + a - ps, p.start + b - ps, kind));
+            }
+        }
+    }
+    out
 }
 
 /// Highlight Tailwind utility classes inside `class="…"` / `class='…'`
@@ -1618,7 +1862,7 @@ fn point_at(text: &str, byte: usize) -> tree_sitter::Point {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_spans, Span};
+    use super::{generic_first, merge_spans, spans_for, Span};
 
     /// The straightforward O(base × over) merge the fast path replaced. Kept as
     /// the oracle: the optimisation is only allowed to change *how long* the
@@ -1742,6 +1986,125 @@ mod tests {
 
     use super::{highlight_lines, HighlightKind};
     use crate::language::Language;
+
+    /// The kind covering the first occurrence of `needle` on `line`.
+    fn kind_at(lang: Language, src: &str, line: usize, needle: &str) -> Option<HighlightKind> {
+        let text = src.lines().nth(line).unwrap();
+        let at = text.find(needle).unwrap();
+        highlight_lines(lang, src)[line]
+            .iter()
+            .find(|s| s.start <= at && at < s.end)
+            .map(|s| s.kind)
+    }
+
+    #[test]
+    fn go_functions_and_calls_beat_the_catch_all_identifier() {
+        let src = "package main\n\nfunc handler(s *Store) {\n\tm := make([]int, 0)\n\ts.Find(m)\n\tfmt.Println(s.name)\n}\n";
+        use HighlightKind::*;
+        assert_eq!(kind_at(Language::Go, src, 2, "handler"), Some(Function));
+        assert_eq!(kind_at(Language::Go, src, 2, "Store"), Some(Type));
+        assert_eq!(kind_at(Language::Go, src, 3, "make"), Some(Function));
+        assert_eq!(kind_at(Language::Go, src, 3, "m "), Some(Variable));
+        assert_eq!(kind_at(Language::Go, src, 4, "Find"), Some(Function));
+        assert_eq!(kind_at(Language::Go, src, 5, "Println"), Some(Function));
+        assert_eq!(kind_at(Language::Go, src, 5, "name"), Some(Property));
+    }
+
+    #[test]
+    fn c_calls_through_fields_are_functions() {
+        let src = "int main(void) {\n  ops->run(1);\n  return s.len;\n}\n";
+        use HighlightKind::*;
+        assert_eq!(kind_at(Language::C, src, 0, "main"), Some(Function));
+        assert_eq!(kind_at(Language::C, src, 1, "run"), Some(Function));
+        assert_eq!(kind_at(Language::C, src, 2, "len"), Some(Property));
+    }
+
+    #[test]
+    fn generic_first_moves_only_top_level_bare_captures() {
+        let q = "(call_expression\n  function: (identifier) @function)\n\n(identifier) @variable\n((identifier) @constant\n (#match? @constant \"^[A-Z]\"))\n";
+        let out = generic_first(q);
+        assert!(out.starts_with(
+            "(identifier) @variable\n(call_expression\n  function: (identifier) @function)"
+        ));
+        assert_eq!(out.lines().count(), q.lines().count());
+    }
+
+    const MD: &str = "# Title **x**\n\nSome **bold**, *it*, ~~gone~~, `code` and [link](https://e.dev).\n\n- [x] done\n  1. nested `n`\n\n> quoted *text*\n\n| A | B |\n|---|:-:|\n| `1` | 2 |\n\n```php\nRoute::get('/x', fn () => 1);\n```\n\n- item\n\n  ```rust\n  fn main() {}\n  ```\n";
+
+    #[test]
+    fn markdown_inline_and_block_styles() {
+        use HighlightKind::*;
+        let k = |line, needle| kind_at(Language::Markdown, MD, line, needle);
+        assert_eq!(k(0, "# "), Some(Heading));
+        assert_eq!(k(0, "Title"), Some(Heading));
+        assert_eq!(k(0, "x**"), Some(Strong));
+        assert_eq!(k(2, "Some"), None);
+        assert_eq!(k(2, "bold"), Some(Strong));
+        assert_eq!(k(2, "it"), Some(Emphasis));
+        assert_eq!(k(2, "gone"), Some(Comment));
+        assert_eq!(k(2, "`code`"), Some(String));
+        assert_eq!(k(2, "link]"), Some(Function));
+        assert_eq!(k(2, "https"), Some(Punctuation));
+        assert_eq!(k(4, "-"), Some(Operator));
+        assert_eq!(k(4, "[x]"), Some(Keyword));
+        assert_eq!(k(5, "1."), Some(Operator));
+        assert_eq!(k(5, "`n`"), Some(String));
+        assert_eq!(k(7, ">"), Some(Comment));
+        assert_eq!(k(7, "text"), Some(Emphasis));
+        assert_eq!(k(9, "| A"), Some(Punctuation));
+        assert_eq!(k(9, "A |"), Some(Strong));
+        assert_eq!(k(10, "|---"), Some(Punctuation));
+        assert_eq!(k(11, "| `"), Some(Punctuation));
+        assert_eq!(k(11, "`1`"), Some(String));
+        assert_eq!(k(11, " 2 "), None);
+    }
+
+    #[test]
+    fn markdown_code_blocks_use_their_own_language() {
+        use HighlightKind::*;
+        let k = |line, needle| kind_at(Language::Markdown, MD, line, needle);
+        // PHP without `<?php` still reads as PHP.
+        assert_eq!(k(13, "```php"), Some(Punctuation));
+        assert_eq!(k(14, "Route"), Some(Type));
+        assert_eq!(k(14, "fn"), Some(Keyword));
+        assert_eq!(k(14, "'/x'"), Some(String));
+        assert_eq!(k(15, "```"), Some(Punctuation));
+        // Inside a list item the indentation is not part of the code, and
+        // the spans land on the right bytes all the same.
+        assert_eq!(k(20, "fn"), Some(Keyword));
+        assert_eq!(k(20, "main"), Some(Function));
+    }
+
+    #[test]
+    fn markdown_spans_never_overlap_or_leave_the_text() {
+        // Every prefix of a document, cut mid-construct, must still give
+        // in-bounds, non-overlapping spans on char boundaries.
+        let doc = format!("{MD}\n<div align=\"center\">\n<img src=\"a.png\">\n</div>\n\nÆøå **ü** [é](x)\n---\ntitle\n===\n");
+        for (cut, _) in doc.char_indices() {
+            let text = &doc[..cut];
+            let mut spans = spans_for(Language::Markdown, text);
+            spans.sort_by_key(|&(s, e, _)| (s, e));
+            for w in spans.windows(2) {
+                assert!(w[0].1 <= w[1].0, "overlap at cut {cut}: {:?}", w);
+            }
+            for &(s, e, _) in &spans {
+                assert!(s < e && e <= text.len(), "bad span {s}..{e} at cut {cut}");
+                assert!(text.is_char_boundary(s) && text.is_char_boundary(e));
+            }
+        }
+    }
+
+    #[test]
+    fn fence_info_names_a_language() {
+        assert_eq!(Language::from_fence("php"), Language::Php);
+        assert_eq!(Language::from_fence("rust title=\"x\""), Language::Rust);
+        assert_eq!(Language::from_fence("go"), Language::Go);
+        assert_eq!(Language::from_fence("golang"), Language::Go);
+        assert_eq!(Language::from_fence("blade"), Language::Blade);
+        assert_eq!(Language::from_fence("js"), Language::JavaScript);
+        assert_eq!(Language::from_fence("{.python}"), Language::PlainText);
+        assert_eq!(Language::from_fence(""), Language::PlainText);
+    }
 
     #[test]
     fn rust_keyword_highlighted() {

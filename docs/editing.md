@@ -30,12 +30,22 @@ the same section.
 
 ## Markdown
 
-A Markdown file wraps at the editor width, and `⌘⇧M` opens a live **preview
-beside the editor** that follows your scrolling and updates as you type:
-headings, paragraphs, quotes, bulleted, numbered and task lists (`- [ ]`,
-`- [x]`), fenced code with a Copy button, tables, horizontal rules,
-strikethrough, links (click to open — a URL in the browser, a relative `.md`
-in the editor) and local images. Text in the preview is selectable.
+A Markdown file wraps at the editor width and is coloured as you write it:
+headings in bold, `**strong**` bold and `*emphasis*` italic, code spans, links
+(the text bright, the `(url)` dimmed), list bullets and numbers, task boxes,
+quotes, table pipes and raw HTML. A fenced code block is coloured in the
+language its fence names — ` ```php `, ` ```blade `, ` ```rust `, ` ```go `,
+` ```js `, ` ```sql ` and the rest — and a PHP snippet needs no `<?php`.
+
+**Preview: on/off** at the right of the breadcrumb bar (or `⌘⇧M`) shows a live
+**preview beside the editor** that follows your scrolling and updates as you
+type: headings, paragraphs, quotes, bulleted, numbered and task lists
+(`- [ ]`, `- [x]`), fenced code coloured in its language with a Copy button,
+tables, horizontal rules, struck-through text, links (click to open — a URL in
+the browser, a relative `.md` in the editor) and local images, including an
+HTML `<img src="…" width="…">` such as a README's centred logo. Text in the
+preview is selectable. The preview stays open until you turn it off; `Esc`
+leaves it alone.
 
 Writing: **Enter** at the end of a list item, task or quote starts the next
 one (numbered lists count on); Enter on an empty item ends the list. **`⌘B`**
@@ -145,6 +155,11 @@ git `HEAD`, use **Show Git Diff vs HEAD**.)
 - Saves are **atomic**: the new text goes to a temporary file that replaces
   the old one, keeping its permissions, symlinks and hard links, so a crash or
   a full disk can't leave half a file. A failed save says so.
+- **Indentation** (what Enter, Tab and `⌘]` insert) is decided per file, and
+  the status bar shows it (`Tabs` or `Spaces: 2`): the `.editorconfig`'s
+  `indent_style` / `indent_size` if it has them; else what the file already
+  uses; else the language's convention (tabs for Go, as `gofmt` writes it);
+  else `tab_width` spaces.
 - **EditorConfig:** if the project has an `.editorconfig`, its `indent_size` /
   `tab_width` set the buffer's tab width, and `trim_trailing_whitespace` /
   `insert_final_newline` override the on-save settings for matching files.

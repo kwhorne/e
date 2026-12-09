@@ -5,8 +5,12 @@
 `e` uses [tree-sitter](https://tree-sitter.github.io/) for fast, accurate syntax
 highlighting. Supported languages include:
 
-Rust · Python · JavaScript · TypeScript · Go · C / C++ · JSON · TOML · PHP ·
-HTML · CSS · Blade · Vue · Svelte · Markdown · Shell
+Rust · Python · JavaScript · TypeScript · Go · C / C++ · JSON · PHP · HTML ·
+CSS · Blade · Vue · Svelte · SQL · Markdown (with fenced code blocks coloured in
+their own language)
+
+TOML and shell scripts are recognised (for comments and the status bar) but
+not yet coloured.
 
 The language is detected from the file extension (and a few special names, like
 `Cargo.lock` and `*.blade.php`).

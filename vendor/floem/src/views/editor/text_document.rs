@@ -112,6 +112,16 @@ impl TextDocument {
         }
     }
 
+    /// (e) What one level of indentation is in this document.
+    pub fn indent_style(&self) -> floem_editor_core::indent::IndentStyle {
+        self.buffer.with_untracked(|b| b.indent_style())
+    }
+
+    /// (e) Set what Enter, Tab and indent/outdent insert as one level.
+    pub fn set_indent_style(&self, style: floem_editor_core::indent::IndentStyle) {
+        self.buffer.update(|b| b.set_indent_style(style));
+    }
+
     /// The buffer's edit revision: it changes with every edit and nothing
     /// else, unlike `cache_rev`, which a repaint request also bumps. (`e` uses
     /// it to tell whether unsaved text changed since it was last backed up.)

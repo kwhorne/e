@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use floem::peniko::Color;
-use floem::text::{Attrs, AttrsList, FamilyOwned, TextLayout};
+use floem::text::{Attrs, AttrsList, FamilyOwned, Style as FontStyle, TextLayout, Weight};
 use floem::views::editor::gutter::{GutterLane, GutterMark};
 use floem::views::editor::id::EditorId;
 use floem::views::editor::layout::{LineExtraStyle, TextLayoutLine};
@@ -240,9 +240,20 @@ impl Styling for SyntaxStyling {
             return;
         };
         for span in spans {
-            if let Some(color) = color_for(span.kind) {
-                attrs.add_span(span.start..span.end, default.clone().color(color));
-            }
+            let color = color_for(span.kind);
+            let a = match span.kind {
+                HighlightKind::Heading | HighlightKind::Strong => {
+                    default.clone().weight(Weight::BOLD)
+                }
+                HighlightKind::Emphasis => default.clone().style(FontStyle::Italic),
+                _ if color.is_none() => continue,
+                _ => default.clone(),
+            };
+            let a = match color {
+                Some(color) => a.color(color),
+                None => a,
+            };
+            attrs.add_span(span.start..span.end, a);
         }
     }
 

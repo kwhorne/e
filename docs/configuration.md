@@ -80,6 +80,8 @@ API keys for Anthropic, OpenAI, Gemini and Grok are **not** in this file: they a
 If a project has an [`.editorconfig`](https://editorconfig.org), `e` honours it
 per file, layered over the global settings above:
 
+- `indent_style` / `indent_size` → what one level of indentation is (a tab or
+  that many spaces), ahead of what the file's content suggests.
 - `indent_size` / `tab_width` → the buffer's tab width.
 - `trim_trailing_whitespace` → overrides `trim_on_save` for matching files.
 - `insert_final_newline` → ensures a single trailing newline on save.

@@ -212,8 +212,8 @@ impl AppState {
         if !crate::emmet::is_expandable(&abbr) {
             return false;
         }
-        let unit = " ".repeat(self.settings.get_untracked().tab_width.clamp(1, 8));
-        let Some(markup) = crate::emmet::expand(&abbr, &unit) else {
+        let unit = buf.doc.indent_style().as_str();
+        let Some(markup) = crate::emmet::expand(&abbr, unit) else {
             return false;
         };
 

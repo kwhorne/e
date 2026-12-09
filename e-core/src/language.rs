@@ -79,6 +79,34 @@ impl Language {
         }
     }
 
+    /// The language a Markdown code fence's info string names (```` ```php ````,
+    /// ```` ```rust title="x" ````), by its first word: a file extension or
+    /// one of the usual aliases. Anything unknown is plain text.
+    pub fn from_fence(info: &str) -> Self {
+        let word = info
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        match word.as_str() {
+            "" => Language::PlainText,
+            "blade" => Language::Blade,
+            "rust" => Language::Rust,
+            "golang" => Language::Go,
+            "javascript" | "node" => Language::JavaScript,
+            "typescript" => Language::TypeScript,
+            "python" | "python3" => Language::Python,
+            "shell" | "console" | "shellsession" => Language::Shell,
+            "c++" => Language::Cpp,
+            "markdown" => Language::Markdown,
+            "jsonc" | "json5" => Language::Json,
+            "xml" | "svg" => Language::Html,
+            "makefile" => Language::Shell,
+            ext => Language::from_path(Path::new(&format!("x.{ext}"))),
+        }
+    }
+
     /// The line-comment token for this language, if it has one.
     pub fn line_comment(self) -> Option<&'static str> {
         use Language::*;

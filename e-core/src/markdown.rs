@@ -5,7 +5,9 @@
 //! READMEs are written in); ordered lists carry their numbers, links their
 //! targets, and images their source, so the renderer can draw all of it.
 
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+use crate::language::Language;
 
 /// An inline run of text with style flags.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,7 +36,11 @@ pub enum Block {
         task: Option<bool>,
         spans: Vec<Span>,
     },
-    Code(String),
+    /// A code block, with the language its fence names (plain text if none).
+    Code {
+        language: Language,
+        code: String,
+    },
     Rule,
     Table {
         header: Vec<Vec<Span>>,
@@ -43,6 +49,8 @@ pub enum Block {
     Image {
         src: String,
         alt: String,
+        /// The width an HTML `<img width="…">` asks for, in pixels.
+        width: Option<u32>,
     },
 }
 
@@ -57,7 +65,7 @@ struct Builder {
     quote: bool,
     /// One entry per open list: the next number for an ordered list.
     lists: Vec<Option<u64>>,
-    code_block: Option<String>,
+    code_block: Option<(Language, String)>,
     heading: Option<u8>,
     /// How many list items are open (an item can hold a nested list).
     items_open: usize,
@@ -74,7 +82,7 @@ struct Builder {
 
 impl Builder {
     fn push_text(&mut self, text: &str, code: bool) {
-        if let Some(cb) = self.code_block.as_mut() {
+        if let Some((_, cb)) = self.code_block.as_mut() {
             cb.push_str(text);
             return;
         }
@@ -105,6 +113,34 @@ impl Builder {
         let spans = self.take_spans();
         if spans.is_empty() {
             return;
+        }
+        // `… an image ![x](y).`: the image stands on its own line, and the
+        // punctuation after it belongs at the end of the text before it, not
+        // alone on a line of its own.
+        let only_punctuation = spans.iter().all(|s| {
+            s.text
+                .chars()
+                .all(|c| c.is_ascii_punctuation() || c.is_whitespace())
+        });
+        if only_punctuation && matches!(self.blocks.last(), Some(Block::Image { .. })) {
+            let before = self
+                .blocks
+                .len()
+                .checked_sub(2)
+                .and_then(|i| self.blocks.get_mut(i));
+            if let Some(
+                Block::Paragraph(prev) | Block::Quote(prev) | Block::ListItem { spans: prev, .. },
+            ) = before
+            {
+                if let Some(last) = prev.last_mut() {
+                    last.text.truncate(last.text.trim_end().len());
+                }
+                prev.extend(spans);
+                return;
+            }
+            if spans.iter().all(|s| s.text.trim().is_empty()) {
+                return;
+            }
         }
         if self.items_open > 0 {
             let depth = self.lists.len().max(1);
@@ -171,13 +207,28 @@ pub fn parse(text: &str) -> Vec<Block> {
                 b.flush_paragraph();
                 b.items_open = b.items_open.saturating_sub(1);
             }
-            Event::Start(Tag::CodeBlock(_)) => {
+            Event::Start(Tag::CodeBlock(kind)) => {
                 b.flush_paragraph();
-                b.code_block = Some(String::new());
+                let language = match kind {
+                    CodeBlockKind::Fenced(info) => Language::from_fence(&info),
+                    CodeBlockKind::Indented => Language::PlainText,
+                };
+                b.code_block = Some((language, String::new()));
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some(code) = b.code_block.take() {
-                    b.blocks.push(Block::Code(code.trim_end().to_string()));
+                if let Some((language, code)) = b.code_block.take() {
+                    b.blocks.push(Block::Code {
+                        language,
+                        code: code.trim_end().to_string(),
+                    });
+                }
+            }
+            // READMEs centre their logo with raw HTML: show its `<img>`s.
+            // Other HTML has no native rendering and stays hidden.
+            Event::Html(html) | Event::InlineHtml(html) => {
+                for (src, alt, width) in html_images(&html) {
+                    b.flush_paragraph();
+                    b.blocks.push(Block::Image { src, alt, width });
                 }
             }
             Event::Start(Tag::Emphasis) => b.italic = true,
@@ -196,7 +247,11 @@ pub fn parse(text: &str) -> Vec<Block> {
                     // An image stands on its own line; text around it becomes
                     // its own paragraph.
                     b.flush_paragraph();
-                    b.blocks.push(Block::Image { src, alt });
+                    b.blocks.push(Block::Image {
+                        src,
+                        alt,
+                        width: None,
+                    });
                 }
             }
             Event::Start(Tag::Table(_)) => {
@@ -243,6 +298,47 @@ pub fn parse(text: &str) -> Vec<Block> {
     b.blocks
 }
 
+/// The `src`, `alt` and pixel `width` of each `<img …>` tag in some HTML.
+fn html_images(html: &str) -> Vec<(String, String, Option<u32>)> {
+    let lower = html.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("<img") {
+        let start = from + at + 4;
+        let end = lower[start..].find('>').map_or(html.len(), |e| start + e);
+        let tag = &html[start..end];
+        if let Some(src) = html_attr(tag, "src") {
+            let width = html_attr(tag, "width").and_then(|w| w.trim_end_matches("px").parse().ok());
+            out.push((src, html_attr(tag, "alt").unwrap_or_default(), width));
+        }
+        from = end;
+    }
+    out
+}
+
+/// An attribute's value in the inside of an HTML tag (`src="x"`, `src='x'`
+/// or `src=x`).
+fn html_attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find(name) {
+        let pos = from + at;
+        from = pos + name.len();
+        let preceded = pos == 0 || lower.as_bytes()[pos - 1].is_ascii_whitespace();
+        let rest = tag[pos + name.len()..].trim_start();
+        let (true, Some(rest)) = (preceded, rest.strip_prefix('=')) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let value = match rest.chars().next()? {
+            q @ ('"' | '\'') => rest[1..].split(q).next()?,
+            _ => rest.split(|c: char| c.is_whitespace() || c == '/').next()?,
+        };
+        return Some(value.to_string());
+    }
+    None
+}
+
 /// Heading level used by the renderer (1..=6).
 pub fn heading_size(level: u8) -> f32 {
     match level {
@@ -258,6 +354,63 @@ pub fn heading_size(level: u8) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{parse, Block};
+    use crate::language::Language;
+
+    #[test]
+    fn code_blocks_carry_their_language() {
+        let blocks = parse("```php\n$a = 1;\n```\n\n    indented\n");
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Code {
+                    language: Language::Php,
+                    code: "$a = 1;".into()
+                },
+                Block::Code {
+                    language: Language::PlainText,
+                    code: "indented".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn punctuation_after_an_image_stays_with_the_text_before_it() {
+        let blocks = parse("See the image ![alt](a.png).\n");
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        match &blocks[0] {
+            Block::Paragraph(spans) => {
+                let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+                assert_eq!(text, "See the image.");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(&blocks[1], Block::Image { src, .. } if src == "a.png"));
+        // Real text after an image still gets its own paragraph.
+        let blocks = parse("![alt](a.png) and more\n");
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+    }
+
+    #[test]
+    fn html_img_tags_become_images() {
+        let blocks = parse(
+            "<div align=\"center\">\n\n<img src=\"icons/e.png\" alt=\"e\" width=\"120\">\n\n</div>\n",
+        );
+        assert_eq!(
+            blocks,
+            vec![Block::Image {
+                src: "icons/e.png".into(),
+                alt: "e".into(),
+                width: Some(120),
+            }]
+        );
+        let blocks = parse("Logo: <img data-src='x' src='a.svg'> here\n");
+        assert!(blocks.contains(&Block::Image {
+            src: "a.svg".into(),
+            alt: String::new(),
+            width: None,
+        }));
+    }
 
     #[test]
     fn parses_heading_and_inline() {
@@ -318,7 +471,8 @@ mod tests {
             blocks[1],
             Block::Image {
                 src: "img/logo.png".into(),
-                alt: "logo".into()
+                alt: "logo".into(),
+                width: None,
             }
         );
     }

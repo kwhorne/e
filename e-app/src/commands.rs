@@ -303,7 +303,8 @@ fn close_overlays(state: AppState) {
     state.picker.open.set(false);
     state.ui.palette_open.set(false);
     state.cmd.open.set(false);
-    state.editor.md_preview.set(false);
+    // The Markdown preview is a pane, not an overlay: it stays until its
+    // switch (or ⌘⇧M) turns it off.
     state.editor.diff_open.set(false);
     state.ui.about_open.set(false);
     state.close_find();

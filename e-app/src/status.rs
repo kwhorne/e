@@ -70,7 +70,16 @@ pub fn status_bar(state: AppState) -> impl IntoView {
             .unwrap_or_default()
     });
 
-    let indent = label(move || format!("Spaces: {}", state.settings.get().tab_width));
+    // What one level of indentation is in the active file (from its
+    // EditorConfig, its content, or its language), not just the setting.
+    let indent = label(move || {
+        use floem::views::editor::core::indent::IndentStyle;
+        match state.active_buffer().map(|b| b.doc.indent_style()) {
+            Some(IndentStyle::Tabs) => "Tabs".to_string(),
+            Some(IndentStyle::Spaces(n)) => format!("Spaces: {n}"),
+            None => format!("Spaces: {}", state.settings.get().tab_width),
+        }
+    });
 
     let line_ending = label(move || match state.active_buffer() {
         Some(b) if b.doc.text().to_string().contains("\r\n") => "CRLF".to_string(),

@@ -1,6 +1,6 @@
-//! How the Markdown preview follows the editor: line by line, so the text at
-//! the top of the editor is at the top of the preview, however much taller an
-//! image or a table is drawn than written. The rules are plain numbers, tested
+//! How the Markdown preview and the editor follow one another: line by line, so
+//! the text at the top of one is at the top of the other, however much taller an
+//! image or a table is drawn than written. The one being scrolled leads. The rules are plain numbers, tested
 //! below; `markdown_view` feeds them the layout.
 
 use std::ops::Range;
@@ -95,6 +95,55 @@ pub fn synced(anchors: &Anchors, ed: EditorView, max: f64) -> f64 {
     y + (max.max(0.0) - y) * t
 }
 
+/// How far to scroll the editor for a preview scrolled to `y` of `max`: where
+/// `synced` gives `y`. `y_of` is where the editor has a line, and `rows` the
+/// tops of its rows from some way down, as `(y, line)`.
+pub fn matching(
+    anchors: &Anchors,
+    y: f64,
+    max: f64,
+    ed: EditorView,
+    y_of: impl Fn(f64) -> f64,
+    rows: impl Fn(f64) -> Vec<(f64, f64)>,
+) -> f64 {
+    if max <= 0.0 {
+        return ed.y; // all of it is in sight
+    }
+    if ed.max <= 0.0 || y <= 0.0 {
+        return 0.0;
+    }
+    if y >= max {
+        return ed.max;
+    }
+    let last_screen = ed.max - ed.height.min(ed.max).max(1.0);
+    let at = y_of(anchors.line_at(y));
+    if at <= last_screen {
+        return at.max(0.0);
+    }
+    // Over the last screenful there is the gain on the text to undo, and
+    // `synced` only ever rises.
+    let rows = rows(last_screen.max(0.0));
+    let (mut low, mut high) = (last_screen.max(0.0), ed.max);
+    for _ in 0..30 {
+        let mid = (low + high) / 2.0;
+        let there = EditorView {
+            line: between(&rows, mid, |p| *p),
+            y: mid,
+            ..ed
+        };
+        if synced(anchors, there, max) < y {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    high
+}
+
+/// How often the editor is sent on for one scroll of the preview. Lines it has
+/// not shown yet count as one row each, so it can have to go twice.
+const TRIES: usize = 8;
+
 /// Whether the preview is where the editor put it or where the reader did.
 /// Outlives the preview's view, which is built anew on every change to the
 /// text: a box ticked further down than the editor is stays in sight.
@@ -105,45 +154,104 @@ pub struct Follow {
     /// Where the preview was last told to go, and where it is.
     asked: f64,
     y: f64,
-    /// Where the reader scrolled it, until the editor scrolls.
+    /// All it was told and hasn't done yet: it can be told twice before it has
+    /// moved once.
+    told: Vec<f64>,
+    /// Where the reader scrolled it, until the editor scrolls by itself.
     own: Option<f64>,
+    /// Whether the editor is to follow, and how often it can yet be sent on.
+    tries: usize,
+    /// Where the editor was sent and hasn't been seen yet.
+    sent: Vec<f64>,
 }
 
 impl Follow {
-    /// A new view starts at the top.
+    /// A new view starts at the top. The text has changed: the editor stays
+    /// where it is, someone may be writing there.
     pub fn rebuilt(&mut self) {
         self.y = 0.0;
+        self.told.clear();
+        self.stay();
+    }
+
+    /// The editor is not to follow, until the reader scrolls again.
+    pub fn stay(&mut self) {
+        self.tries = 0;
+        self.sent.clear();
     }
 
     /// Where the preview goes, with the editor scrolled to `editor`; `synced`
     /// is the place that matches it.
     pub fn place(&mut self, editor: f64, synced: f64, max: f64) -> f64 {
         if self.editor.replace(editor) != Some(editor) {
-            self.own = None;
+            // Where it was sent, or somewhere of its own?
+            match self.sent.iter().position(|s| (s - editor).abs() <= 1.0) {
+                Some(i) => drop(self.sent.drain(..=i)),
+                None => {
+                    self.own = None;
+                    self.stay();
+                }
+            }
         }
-        self.asked = self.own.unwrap_or(synced).clamp(0.0, max.max(0.0));
+        self.ask(self.own.unwrap_or(synced), max)
+    }
+
+    fn ask(&mut self, y: f64, max: f64) -> f64 {
+        self.asked = y.clamp(0.0, max.max(0.0));
+        let there = self.told.last().unwrap_or(&self.y);
+        if (self.asked - there).abs() > 1.0 {
+            self.told.push(self.asked);
+        }
         self.asked
     }
 
     /// The reader followed a link to `y`: theirs, as if they had scrolled there.
     pub fn go(&mut self, y: f64, max: f64) -> f64 {
-        self.asked = y.clamp(0.0, max.max(0.0));
-        self.own = Some(self.asked);
+        self.own = Some(self.ask(y, max));
+        self.tries = TRIES;
         self.asked
     }
 
+    /// Where to send the editor, which is at `editor`, if it is to follow the
+    /// preview and isn't at `matching`, the place for that, already.
+    pub fn send(&mut self, editor: f64, matching: f64) -> Option<f64> {
+        let there = self.sent.last().unwrap_or(&editor);
+        if self.tries == 0 || (there - matching).abs() <= 1.0 {
+            return None;
+        }
+        self.tries -= 1;
+        self.sent.push(matching);
+        Some(matching)
+    }
+
+    pub fn leads(&self) -> bool {
+        self.tries > 0
+    }
+
     /// The preview moved to `y`: as told, by the reader, or because what it
-    /// shows got shorter.
-    pub fn scrolled(&mut self, y: f64, max: f64) {
+    /// shows got shorter. Whether it was the reader.
+    pub fn scrolled(&mut self, y: f64, max: f64) -> bool {
         if y == self.y {
-            return;
+            return false;
         }
         self.y = y;
-        let as_told = (y - self.asked).abs() <= 1.0;
+        let near = |told: &f64| (y - told).abs() <= 1.0;
+        // One at a time: told 0, 500 and 0 again, it goes to all three.
+        let done = self.told.iter().position(near);
+        let as_told = done.is_some() || near(&self.asked);
+        if let Some(i) = done {
+            self.told.drain(..=i);
+        }
         let shorter = y < self.asked && max - y <= 1.0;
-        if self.own.is_some() || !(as_told || shorter) {
+        let reader = !(as_told || shorter);
+        if self.own.is_some() || reader {
             self.own = Some(y);
         }
+        if reader {
+            self.told.clear();
+            self.tries = TRIES;
+        }
+        reader
     }
 
     pub fn y(&self) -> f64 {
@@ -280,6 +388,105 @@ mod tests {
         f.rebuilt();
         assert_eq!(f.place(100.0, 300.0, 900.0), 700.0);
         assert_eq!(f.place(110.0, 310.0, 900.0), 310.0);
+    }
+
+    #[test]
+    fn the_editor_goes_where_the_preview_would_have_followed_it() {
+        // Lines of 20, the odd ones wrapped to three rows.
+        let rows_of = |line: usize| if line % 2 == 1 { 3 } else { 1 };
+        let row_tops: Vec<(f64, f64)> = (0..100)
+            .flat_map(|l| (0..rows_of(l)).map(move |r| l as f64 + r as f64 / rows_of(l) as f64))
+            .chain([100.0])
+            .enumerate()
+            .map(|(row, line)| (row as f64 * 20.0, line))
+            .collect();
+        let y_of = |line: f64| between(&row_tops, line, |p| (p.1, p.0));
+        let rows = |from: f64| {
+            let first = row_tops.partition_point(|r| r.0 <= from) - 1;
+            row_tops[first..].to_vec()
+        };
+        // An image on line 30 and hidden lines at 60.
+        let a = Anchors::new(
+            [
+                (0..30, (28.0, 900.0)),
+                (30..31, (910.0, 1900.0)),
+                (31..60, (1910.0, 2500.0)),
+                (70..100, (2510.0, 3400.0)),
+            ],
+            100,
+            3428.0,
+        );
+        for (height, max) in [(500.0, 2928.0), (3900.0, 400.0)] {
+            let ed = |y: f64| EditorView {
+                line: between(&row_tops, y, |p| *p),
+                y,
+                max: 4000.0 - height,
+                height,
+            };
+            for y in 0..=max as usize {
+                let y = y as f64;
+                let to = matching(&a, y, max, ed(7.0), y_of, rows);
+                assert!((0.0..=4000.0 - height).contains(&to), "{y}: {to}");
+                let back = synced(&a, ed(to), max);
+                assert!((back - y).abs() < 0.01, "{y} -> {to} -> {back}");
+            }
+            // A preview all in sight leaves the editor alone.
+            assert_eq!(matching(&a, 0.0, 0.0, ed(7.0), y_of, rows), 7.0);
+        }
+    }
+
+    #[test]
+    fn the_editor_follows_the_reader_and_does_not_lead_back() {
+        let mut f = Follow::default();
+        f.place(0.0, 0.0, 900.0);
+        assert_eq!(f.send(0.0, 0.0), None);
+        // Two turns of the wheel before the editor is seen to move.
+        assert!(f.scrolled(300.0, 900.0));
+        assert_eq!(f.send(0.0, 100.0), Some(100.0));
+        assert_eq!(f.send(0.0, 100.0), None, "sent there already");
+        assert!(f.scrolled(400.0, 900.0));
+        assert_eq!(f.send(0.0, 150.0), Some(150.0));
+        for editor in [100.0, 150.0] {
+            assert_eq!(f.place(editor, 77.0, 900.0), 400.0, "{editor}");
+        }
+        // It wasn't quite there: a line above turned out to be two rows.
+        assert_eq!(f.send(150.0, 170.0), Some(170.0));
+        assert_eq!(f.place(170.0, 77.0, 900.0), 400.0);
+        assert_eq!(f.send(170.0, 170.0), None);
+        // The editor scrolls by itself: the preview follows, and doesn't lead.
+        assert_eq!(f.place(200.0, 500.0, 900.0), 500.0);
+        assert!(!f.scrolled(500.0, 900.0));
+        assert_eq!(f.send(200.0, 0.0), None);
+        // Nor does it once the text has changed, or for ever.
+        assert!(f.scrolled(600.0, 900.0));
+        f.rebuilt();
+        assert_eq!(f.send(200.0, 0.0), None);
+        assert!(f.scrolled(650.0, 900.0));
+        let sent = (0..100).filter(|n| f.send(200.0, (n % 2) as f64 * 90.0).is_some());
+        assert_eq!(sent.count(), TRIES);
+        // A link leads too.
+        f.go(700.0, 900.0);
+        assert!(f.leads());
+    }
+
+    #[test]
+    fn told_twice_before_it_has_moved_is_not_the_reader_scrolling() {
+        let mut f = Follow::default();
+        assert_eq!(f.place(100.0, 300.0, 900.0), 300.0);
+        assert_eq!(f.place(200.0, 600.0, 900.0), 600.0);
+        assert!(!f.scrolled(300.0, 900.0));
+        assert!(!f.scrolled(600.0, 900.0));
+        assert_eq!(f.place(210.0, 620.0, 900.0), 620.0);
+        assert!(!f.scrolled(620.0, 900.0));
+        // There, back and there again.
+        for y in [0.0, 500.0, 0.0] {
+            f.place(y, y, 900.0);
+        }
+        for y in [0.0, 500.0, 0.0] {
+            assert!(!f.scrolled(y, 900.0), "{y}");
+        }
+        // Back to a place it was once told is the reader, though.
+        assert!(f.scrolled(300.0, 900.0));
     }
 
     #[test]

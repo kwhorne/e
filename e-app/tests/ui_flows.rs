@@ -948,11 +948,13 @@ fn markdown_links_go_to_headings_and_details_open() {
     click(3.0);
     app.wait_for("them folded again", |s| !inside(s));
 
-    // The preview goes there, and the editor stays.
+    // The preview goes there, and the editor along with it; its caret stays.
     click(0.0);
     let far = line_of("## The far end");
-    let s = app.wait_for("the far end", |s| (line(s) - far).abs() < 0.5);
-    assert_eq!(s["editor"]["top"], 1);
+    let s = app.wait_for("the far end", |s| {
+        (line(s) - far).abs() < 0.5 && (s["editor"]["top"].as_f64().unwrap() - far).abs() <= 1.0
+    });
+    assert_eq!(s["editor"]["line"], 1);
     to_the_top();
 
     // Into the details, which open for it.
@@ -1037,22 +1039,109 @@ fn the_markdown_preview_follows_lines_and_ticks_tasks() {
     app.keys(&["cmd+down"]);
     app.wait_for("the last box", in_sight);
 
-    // The preview scrolled on its own, by its scroll bar: a tick leaves it.
+    // The preview scrolled, by its scroll bar: the editor goes along, but not
+    // its caret, and a tick moves neither.
     app.keys(&["cmd+up"]);
     let s = app.wait_for("the top", |s| line(s) == 1.0);
     let pane = &s["preview"]["rect"];
     let width = pane[2].as_f64().unwrap() - pane[0].as_f64().unwrap();
     click(pane, 1.0 - 4.0 / width, 0.99);
     let before = app.wait_for("the last box, by the scroll bar", in_sight);
-    assert_eq!(before["editor"]["top"], 1);
+    let top = |s: &Value| s["editor"]["top"].as_f64().unwrap();
+    let before = match top(&before) > 1.0 {
+        true => before,
+        false => app.wait_for("the editor along with it", |s| top(s) > 1.0),
+    };
+    assert!((line(&before) - top(&before)).abs() < 30.0, "{before:#}");
+    assert_eq!(before["editor"]["line"], 1);
     click(&before["preview"]["tasks"][1]["rect"], 0.5, 0.5);
     let after = app.wait_for("the last box cleared", |s| checked(s, 1) == false);
     std::thread::sleep(Duration::from_millis(400));
     let after_all = app.state();
     for s in [&after, &after_all] {
         assert!((line(s) - line(&before)).abs() < 0.5, "{before:#}\n{s:#}");
+        assert_eq!(top(s), top(&before), "{before:#}\n{s:#}");
     }
     saved("cleared", &text.replace("[x] last", "[ ] last"));
+}
+
+/// Scrolling the Markdown preview scrolls the editor to the same line, through
+/// lines that wrap and blocks drawn taller than written, and typing goes back
+/// to the caret.
+#[test]
+#[ignore = "opens a window; run with --ignored"]
+fn the_editor_follows_the_markdown_preview() {
+    let app = App::launch(json!({}));
+    let long = "words that go on and on until the line has wrapped ".repeat(8);
+    let text: String = (0..60)
+        .map(|n| match n % 3 {
+            0 => format!("## Part {n}\n\n"),
+            1 => format!("{long}\n\n"),
+            _ => "```\na\nb\nc\n```\n\n".to_string(),
+        })
+        .collect();
+    std::fs::write(app.file("LONG.md"), format!("{text}The end\n")).unwrap();
+    app.open("LONG.md");
+    app.keys(&["shift+cmd+m"]);
+    let line = |s: &Value| s["preview"]["line"].as_f64().unwrap_or(0.0);
+    let top = |s: &Value| s["editor"]["top"].as_f64().unwrap();
+    let s = app.wait_for("the preview", |s| {
+        s["preview"]["rect"][3].as_f64() > Some(0.0)
+    });
+    let pane: Vec<f64> = (0..4)
+        .map(|i| s["preview"]["rect"][i].as_f64().unwrap())
+        .collect();
+    let bar = |down: f64| {
+        let (x, y) = (pane[2] - 4.0, pane[1] + (pane[3] - pane[1]) * down);
+        let r = app.call(json!({"method": "click", "x": x, "y": y}));
+        assert_eq!(r["ok"], true, "{r}");
+        // A click outside the editor takes the keyboard from it.
+        let r = app.call(json!({"method": "focus", "target": "editor"}));
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    let mut seen = Vec::new();
+    for down in [0.3, 0.6, 0.45, 0.75] {
+        let was = app.state();
+        bar(down);
+        app.wait_for("the preview scrolled", |s| {
+            (line(s) - line(&was)).abs() > 3.0
+        });
+        app.wait_for("the editor beside it", |s| (top(s) - line(s)).abs() <= 1.0);
+        // And there they stay.
+        std::thread::sleep(Duration::from_millis(300));
+        let s = app.state();
+        assert!((top(&s) - line(&s)).abs() <= 1.0, "{down}: {s:#}");
+        assert_eq!(s["editor"]["line"], 1, "the caret stays");
+        seen.push(line(&s));
+    }
+    assert!(
+        seen[0] < seen[2] && seen[2] < seen[1] && seen[1] < seen[3],
+        "{seen:?}"
+    );
+
+    // The end of one is the end of the other.
+    bar(0.995);
+    app.wait_for("the end of both", |s| top(s) > seen[3]);
+    std::thread::sleep(Duration::from_millis(300));
+    let at_end = app.state();
+    app.keys(&["cmd+down"]);
+    std::thread::sleep(Duration::from_millis(300));
+    let end = app.state();
+    assert!(end["editor"]["line"].as_u64() > Some(100), "{end:#}");
+    assert!(
+        (top(&end) - top(&at_end)).abs() <= 1.0,
+        "{at_end:#}\n{end:#}"
+    );
+
+    // Typing is at the caret, and the preview follows there.
+    app.keys(&["cmd+up"]);
+    app.wait_for("the top", |s| line(s) == 1.0);
+    bar(0.6);
+    app.wait_for("further down", |s| top(s) > 20.0);
+    app.type_text("x");
+    app.wait_for("the caret and the preview by it", |s| {
+        top(s) == 1.0 && line(s) < 2.0
+    });
 }
 
 #[test]

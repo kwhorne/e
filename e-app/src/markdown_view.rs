@@ -34,7 +34,7 @@ use e_core::markdown::{
     Cell as TableCell, ColumnAlign, Span, Task,
 };
 
-use crate::markdown_scroll::{synced, Anchors, EditorView, Follow};
+use crate::markdown_scroll::{matching, synced, Anchors, EditorView, Follow};
 use crate::state::AppState;
 use crate::theme;
 
@@ -775,6 +775,48 @@ fn editor_view(ed: &floem::views::editor::Editor) -> EditorView {
     }
 }
 
+/// How far to scroll the editor for what the preview shows at `y` of `max`.
+fn editor_place(
+    ed: &floem::views::editor::Editor,
+    view: EditorView,
+    anchors: &Anchors,
+    y: f64,
+    max: f64,
+) -> f64 {
+    use floem::views::editor::visual_line::VLine;
+    let line_h = (ed.line_height(0) as f64).max(1.0);
+    let rows = ed.last_vline().get() + 1;
+    let lines = ed.num_lines();
+    let first_row = |line: usize| match line < lines {
+        true => ed.vline_of_line(line).get(),
+        false => rows,
+    };
+    let y_of = |line: f64| {
+        let (top, end) = (first_row(line as usize), first_row(line as usize + 1));
+        (top as f64 + line.fract() * end.saturating_sub(top) as f64) * line_h
+    };
+    let rows_from = |from: f64| {
+        ed.iter_vlines(false, VLine((from / line_h) as usize))
+            .map(|row| {
+                let into = row.rvline.line_index as f64 / row.line_count.max(1) as f64;
+                (
+                    row.vline.get() as f64 * line_h,
+                    row.rvline.line as f64 + into,
+                )
+            })
+            .chain([(rows as f64 * line_h, lines as f64)])
+            .collect()
+    };
+    matching(anchors, y, max, view, y_of, rows_from)
+}
+
+/// Scroll the editor, once: its `scroll_to` is also what a split starts with.
+fn scroll_editor(ed: &floem::views::editor::Editor, y: f64) {
+    let x = ed.viewport.get_untracked().x0;
+    ed.scroll_to.set(Some(floem::kurbo::Vec2::new(x, y)));
+    ed.scroll_to.set(None);
+}
+
 impl AppState {
     /// A link clicked in the preview: a URL opens outside, a relative file (a
     /// sibling `.md`, say) opens in the editor, at the heading named after a `#`.
@@ -881,10 +923,9 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
             let Some(buf) = state.active_buffer() else {
                 return empty().into_any();
             };
-            let text = {
-                use floem::views::editor::text::Document;
-                buf.doc.text().to_string()
-            };
+            use floem::views::editor::text::Document;
+            let text = buf.doc.text().to_string();
+            let rev = buf.doc.rev();
             let base: Option<PathBuf> = buf
                 .file
                 .path
@@ -896,10 +937,18 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
             let boxes = Boxes {
                 on_tick: {
                     let (text, ticked) = (text.clone(), ticked.clone());
+                    let editor = buf.editor;
                     Rc::new(move |at| {
                         ticked.set(true);
+                        let ed = editor.get_untracked();
+                        let y = ed.as_ref().map(|ed| ed.viewport.get_untracked().y0);
                         state.markdown_flip_task(&text, at);
                         ticked.set(false);
+                        // A change to the text brings the editor to its caret,
+                        // which can be far from the box.
+                        if let (Some(ed), Some(y)) = (ed, y) {
+                            scroll_editor(&ed, y);
+                        }
                         // The click took the keyboard: ⌘Z is the editor's.
                         state.editor.focus_pulse.update(|n| *n += 1);
                     })
@@ -922,8 +971,8 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
                 ..Default::default()
             };
             let placed = Rc::new(markdown::parse_placed(&text));
-            // Bumped when the blocks have been laid out, and when a link is
-            // followed; `goal` is where to, until it has been laid out.
+            // Bumped when the blocks have been laid out, and when the reader
+            // scrolls or follows a link; `goal` is where to, until it has been laid out.
             let laid_out = RwSignal::new(0u64);
             let goal: Rc<RefCell<Option<Goal>>> = Rc::default();
             let ctx = Ctx {
@@ -996,9 +1045,15 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
             }));
             let scrolled = follow.clone();
             view.style(|s| s.size_full().background(theme::bg()))
-                .on_scroll(move |shown| scrolled.borrow_mut().scrolled(shown.y0, max()))
+                .on_scroll(move |shown| {
+                    let by_reader = scrolled.borrow_mut().scrolled(shown.y0, max());
+                    if by_reader {
+                        laid_out.update(|n| *n += 1); // for the editor to follow
+                    }
+                })
                 .scroll_to(move || {
-                    let ed = editor_view(&buf.editor.get()?);
+                    let editor = buf.editor.get()?;
+                    let ed = editor_view(&editor);
                     if laid_out.get() == 0 {
                         return None;
                     }
@@ -1013,6 +1068,17 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
                     if let Some(y) = there {
                         goal.take();
                         to = follow.go(y, max());
+                    }
+                    if buf.doc.rev() != rev {
+                        follow.stay(); // about to be built anew
+                    }
+                    if follow.leads() {
+                        let matching = editor_place(&editor, ed, &anchors.borrow(), to, max());
+                        let sent = follow.send(ed.y, matching);
+                        drop(follow);
+                        if let Some(y) = sent {
+                            scroll_editor(&editor, y);
+                        }
                     }
                     Some(Point::new(0.0, to))
                 })

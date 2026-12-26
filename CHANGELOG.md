@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The editor follows the Markdown preview too.** Scroll the preview, or follow
+  a link in it, and the editor goes to the same line; its caret stays where it
+  was, and typing goes back there. The preview no longer keeps a place of its
+  own while the editor is somewhere else.
+
 ## [0.41.1] - 2026-12-26
 
 ### Changed

@@ -38,7 +38,7 @@ language its fence names — ` ```php `, ` ```blade `, ` ```rust `, ` ```go `,
 ` ```js `, ` ```sql ` and the rest — and a PHP snippet needs no `<?php`.
 
 **Preview: on/off** at the right of the breadcrumb bar (or `⌘⇧M`) shows a live
-**preview beside the editor** that follows your scrolling line by line and
+**preview beside the editor**. The two scroll together, line by line, and it
 updates as you type: headings, paragraphs, quotes, bulleted, numbered and task lists
 (`- [ ]`, `- [x]`), fenced code coloured in its language with a Copy button,
 tables with their columns aligned (`:--`, `:-:`, `--:`) and images in their
@@ -52,8 +52,9 @@ out the ones nothing refers to), `<details>` that open and close with a click,
 and local images, including an HTML
 `<img src="…" width="…">` such as a README's centred logo. YAML front matter is
 shown as a block at the top. Click a task's box to tick or clear it: the text
-changes with it, and `⌘Z` undoes it. Scroll the preview on its own and it stays
-there until you scroll the editor. Text in the preview is selectable. The preview stays open until you turn it off; `Esc`
+changes with it, and `⌘Z` undoes it. Scroll the preview, or follow a
+link in it, and the editor goes to the same line, its caret staying where it
+was. Text in the preview is selectable. The preview stays open until you turn it off; `Esc`
 leaves it alone.
 
 Writing: **Enter** at the end of a list item, task or quote starts the next

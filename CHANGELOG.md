@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   you were, which drifted wherever an image, a table or a code block is drawn
   taller or shorter than it is written.
 
+### Fixed
+
+- **`↓` and `↑` go through wrapped lines row by row.** After `⌘↑`, Home, End or
+  `⌘↓` the caret stayed on the first wrapped line it came to, and from the end
+  of a wrapped row `↓` skipped the next one.
+
 ## [0.37.0] - 2026-12-26
 
 ### Added

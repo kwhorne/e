@@ -1102,8 +1102,22 @@ impl Editor {
 
                 col.min(self.line_end_col(line, caret))
             }
-            // Otherwise it is the same as the other function
-            _ => self.line_horiz_col(line, horiz, caret),
+            // The start and end of the wrapped row, not of the whole line: those are on other
+            // rows, so moving to them would leave the cursor where it was.
+            _ => {
+                // How the line wraps isn't known until it is laid out.
+                self.text_layout(line);
+                let info = self.rvline_info(RVLine { line, line_index });
+                let last = self.last_col(info, caret);
+                match horiz {
+                    ColPosition::End => last,
+                    ColPosition::FirstNonBlank => {
+                        let non_blank = info.first_non_blank_character(&self.text_prov());
+                        (non_blank - self.offset_of_line(line)).min(last)
+                    }
+                    _ => self.first_col(info),
+                }
+            }
         }
     }
 

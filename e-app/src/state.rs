@@ -3280,6 +3280,71 @@ mod caret_tests {
     }
 
     #[test]
+    fn up_and_down_visit_every_row_of_wrapped_lines() {
+        use floem::kurbo::Rect;
+        use floem::views::editor::core::cursor::{ColPosition, CursorAffinity};
+        use floem::views::editor::core::mode::Mode;
+        use floem::views::editor::core::movement::Movement;
+        use floem::views::editor::movement::move_offset;
+        use floem::views::editor::visual_line::RVLine;
+
+        let text = "# a\n\n- [ ] many words that wrap onto rows of their own\nshort\n\n  one more line with words enough to wrap again\nend";
+        let laid_out = || {
+            let cx = Scope::new();
+            let doc = Rc::new(TextDocument::new(cx, text));
+            let ed = Editor::new(cx, doc, Rc::new(SimpleStyling::new()), false);
+            ed.viewport.set(Rect::new(0.0, 0.0, 130.0, 1000.0));
+            ed
+        };
+        let ed = laid_out();
+        let mut rows: Vec<RVLine> = Vec::new();
+        for line in 0..7 {
+            let n = ed.text_layout(line).line_count();
+            rows.extend((0..n).map(|i| RVLine::new(line, i)));
+        }
+        let wrapped = |line| rows.iter().filter(|r| r.line == line).count() >= 3;
+        assert!(wrapped(2) && wrapped(5), "{rows:?}");
+
+        // The rows the caret is on, from `offset` until it stops.
+        let walk = |movement: &Movement, offset: usize, horiz: Option<ColPosition>| {
+            // Lines are laid out only as the caret gets to them.
+            let ed = laid_out();
+            let (mut offset, mut horiz) = (offset, horiz);
+            let mut affinity = CursorAffinity::Forward;
+            ed.text_layout(ed.line_of_offset(offset));
+            let mut seen = vec![ed.rvline_of_offset(offset, affinity)];
+            for _ in 1..rows.len() {
+                (offset, horiz) = move_offset(
+                    &ed,
+                    offset,
+                    horiz.as_ref(),
+                    &mut affinity,
+                    1,
+                    movement,
+                    Mode::Insert,
+                );
+                ed.text_layout(ed.line_of_offset(offset));
+                seen.push(ed.rvline_of_offset(offset, affinity));
+            }
+            seen
+        };
+        let up: Vec<RVLine> = rows.iter().rev().copied().collect();
+        // After ⌘↑ or Home, End, the first non-blank, a click (nothing), and
+        // far to the right.
+        for horiz in [
+            Some(ColPosition::Start),
+            Some(ColPosition::End),
+            Some(ColPosition::FirstNonBlank),
+            None,
+            Some(ColPosition::Col(40.0)),
+            Some(ColPosition::Col(5000.0)),
+        ] {
+            assert_eq!(walk(&Movement::Down, 0, horiz), rows, "{horiz:?}");
+            assert_eq!(walk(&Movement::Up, text.len(), horiz), up, "{horiz:?}");
+        }
+    }
+
+    #[test]
     fn an_edit_from_outside_an_editor_keeps_both_carets_on_the_text() {
         // A format or trim that shortens the file, with a caret at its end in
         // each pane.

@@ -291,6 +291,10 @@ fn find_prev_rvline(view: &Editor, start: RVLine, count: usize) -> Option<RVLine
         return Some(start);
     }
 
+    // The line above may be out of sight and not laid out: without this it would count as one
+    // row, and we'd land on its first.
+    view.text_layout(start.line.saturating_sub(1));
+
     // We can't just directly subtract count because of multi-line phantom text.
     // As just subtracting count wouldn't properly skip over the phantom lines.
     // So we have to search backwards for the previous line that has real content.
@@ -351,14 +355,14 @@ fn move_up(
         horiz.unwrap_or_else(|| ColPosition::Col(view.line_point_of_offset(offset, *affinity).x));
     let col = view.rvline_horiz_col(rvline, &horiz, mode != Mode::Normal);
 
-    // TODO: this should maybe be doing `new_offset == info.interval.start`?
-    *affinity = if col == 0 {
+    let new_offset = view.offset_of_line_col(rvline.line, col);
+
+    // At the start of a wrapped row, the offset is also the end of the row before it.
+    *affinity = if new_offset == view.rvline_info(rvline).interval.start {
         CursorAffinity::Forward
     } else {
         CursorAffinity::Backward
     };
-
-    let new_offset = view.offset_of_line_col(rvline.line, col);
 
     (new_offset, horiz)
 }
@@ -385,12 +389,7 @@ fn move_down_last_rvline(
     (new_offset, horiz)
 }
 
-fn find_next_rvline_info(
-    view: &Editor,
-    offset: usize,
-    start: RVLine,
-    count: usize,
-) -> Option<VLineInfo<()>> {
+fn find_next_rvline_info(view: &Editor, start: RVLine, count: usize) -> Option<VLineInfo<()>> {
     // We can't just directly add count because of multi-line phantom text.
     // These lines are 'not there' and also don't have any position that can be moved into
     // (unlike phantom text that is mixed with real text)
@@ -408,8 +407,9 @@ fn find_next_rvline_info(
             continue;
         }
 
-        if next_info.interval.start <= offset {
-            // If we're on or before our current visual line then we skip it
+        if next_info.rvline <= start {
+            // If we're on or before our current visual line then we skip it. (Not by offset: at
+            // the end of a wrapped row that is where the next row starts.)
             continue;
         }
 
@@ -438,7 +438,7 @@ fn move_down(
 ) -> (usize, ColPosition) {
     let rvline = view.rvline_of_offset(offset, *affinity);
 
-    let Some(info) = find_next_rvline_info(view, offset, rvline, count) else {
+    let Some(info) = find_next_rvline_info(view, rvline, count) else {
         // There was no next entry, this typically means that we would go past the end if we went
         // further
         return move_down_last_rvline(view, offset, affinity, horiz, mode);

@@ -5,7 +5,9 @@ up and the conventions we follow.
 
 ## Getting started
 
-1. Install [Rust](https://rustup.rs) 1.87 or newer.
+1. Install [Rust](https://rustup.rs) with rustup. It fetches the version in
+   `rust-toolchain.toml`, the one CI uses, the first time you build. (Without
+   rustup, 1.87 or newer builds e, but Clippy may not agree with CI's.)
 2. Fork and clone the repository.
 3. Build and run:
    ```sh

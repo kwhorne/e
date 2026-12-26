@@ -38,8 +38,8 @@ language its fence names — ` ```php `, ` ```blade `, ` ```rust `, ` ```go `,
 ` ```js `, ` ```sql ` and the rest — and a PHP snippet needs no `<?php`.
 
 **Preview: on/off** at the right of the breadcrumb bar (or `⌘⇧M`) shows a live
-**preview beside the editor** that follows your scrolling and updates as you
-type: headings, paragraphs, quotes, bulleted, numbered and task lists
+**preview beside the editor** that follows your scrolling line by line and
+updates as you type: headings, paragraphs, quotes, bulleted, numbered and task lists
 (`- [ ]`, `- [x]`), fenced code coloured in its language with a Copy button,
 tables with their columns aligned (`:--`, `:-:`, `--:`) and images in their
 cells, GitHub's callouts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`,
@@ -47,7 +47,9 @@ cells, GitHub's callouts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`,
 struck-through text, links (click to open — a URL in the browser, a relative
 `.md` in the editor) and local images, including an HTML
 `<img src="…" width="…">` such as a README's centred logo. YAML front matter is
-shown as a block at the top. Text in the preview is selectable. The preview stays open until you turn it off; `Esc`
+shown as a block at the top. Click a task's box to tick or clear it: the text
+changes with it, and `⌘Z` undoes it. Scroll the preview on its own and it stays
+there until you scroll the editor. Text in the preview is selectable. The preview stays open until you turn it off; `Esc`
 leaves it alone.
 
 Writing: **Enter** at the end of a list item, task or quote starts the next

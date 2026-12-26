@@ -852,6 +852,90 @@ fn writing_markdown_toggles_bold_and_leaves_code_alone() {
     );
 }
 
+/// The Markdown preview keeps to the editor's lines, and its task boxes tick
+/// the text: undone with ⌘Z, and without the preview losing its place.
+#[test]
+#[ignore = "opens a window; run with --ignored"]
+fn the_markdown_preview_follows_lines_and_ticks_tasks() {
+    let app = App::launch(json!({}));
+    let todo = app.file("TODO.md");
+    // Drawn far from evenly: a long code block, then headings.
+    let code = "code\n".repeat(60);
+    let headings: String = (0..40).map(|n| format!("# Heading {n}\n\n")).collect();
+    let text = format!("- [ ] first\n\n```\n{code}```\n\n{headings}> - [x] last\n");
+    std::fs::write(&todo, &text).unwrap();
+    app.open("TODO.md");
+    app.keys(&["shift+cmd+m"]);
+    let line = |s: &Value| s["preview"]["line"].as_f64().unwrap_or(0.0);
+    let checked = |s: &Value, task: usize| s["preview"]["tasks"][task]["checked"].clone();
+    let click = |rect: &Value, x: f64, y: f64| {
+        let at = |a: usize, b: usize, t: f64| {
+            let (a, b) = (rect[a].as_f64().unwrap(), rect[b].as_f64().unwrap());
+            a + (b - a) * t
+        };
+        let r = app.call(json!({"method": "click", "x": at(0, 2, x), "y": at(1, 3, y)}));
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    let saved = |what: &str, expected: &str| {
+        app.keys(&["cmd+s"]);
+        let start = Instant::now();
+        while std::fs::read_to_string(&todo).unwrap() != expected {
+            assert!(start.elapsed() < PATIENCE, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    let s = app.wait_for("the preview", |s| {
+        s["preview"]["tasks"][1]["rect"][3].as_f64() > Some(0.0)
+    });
+    assert_eq!(
+        (checked(&s, 0), checked(&s, 1)),
+        (json!(false), json!(true))
+    );
+    assert_eq!(line(&s), 1.0);
+
+    click(&s["preview"]["tasks"][0]["rect"], 0.5, 0.5);
+    app.wait_for("the first box ticked", |s| checked(s, 0) == true);
+    saved("ticked", &text.replace("[ ] first", "[x] first"));
+    app.keys(&["cmd+z"]);
+    app.wait_for("the first box cleared", |s| checked(s, 0) == false);
+    saved("undone", &text);
+
+    // The same line at the top of both.
+    for caret in [60, 90, 110] {
+        app.caret_to(caret);
+        let s = app.wait_for("the preview beside the editor", |s| {
+            let top = s["editor"]["top"].as_f64().unwrap();
+            top > 1.0 && (line(s) - top).abs() <= 1.0
+        });
+        assert_eq!(s["editor"]["line"], caret);
+    }
+    // And the end of both.
+    let in_sight = |s: &Value| {
+        let (pane, last) = (&s["preview"]["rect"], &s["preview"]["tasks"][1]["rect"]);
+        last[1].as_f64() > pane[1].as_f64() && last[3].as_f64() < pane[3].as_f64()
+    };
+    app.keys(&["cmd+down"]);
+    app.wait_for("the last box", in_sight);
+
+    // The preview scrolled on its own, by its scroll bar: a tick leaves it.
+    app.keys(&["cmd+up"]);
+    let s = app.wait_for("the top", |s| line(s) == 1.0);
+    let pane = &s["preview"]["rect"];
+    let width = pane[2].as_f64().unwrap() - pane[0].as_f64().unwrap();
+    click(pane, 1.0 - 4.0 / width, 0.99);
+    let before = app.wait_for("the last box, by the scroll bar", in_sight);
+    assert_eq!(before["editor"]["top"], 1);
+    click(&before["preview"]["tasks"][1]["rect"], 0.5, 0.5);
+    let after = app.wait_for("the last box cleared", |s| checked(s, 1) == false);
+    std::thread::sleep(Duration::from_millis(400));
+    let after_all = app.state();
+    for s in [&after, &after_all] {
+        assert!((line(s) - line(&before)).abs() < 0.5, "{before:#}\n{s:#}");
+    }
+    saved("cleared", &text.replace("[x] last", "[ ] last"));
+}
+
 #[test]
 #[ignore = "opens a window; run with --ignored"]
 fn a_message_shows_in_the_window_counts_repeats_and_goes() {

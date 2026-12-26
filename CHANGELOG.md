@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Task boxes in the Markdown preview can be clicked.** The `[ ]` or `[x]` in
+  the text changes with them, `⌘Z` undoes it, and the preview stays where you
+  had scrolled it.
+
+### Changed
+
+- **The Markdown preview follows the editor line by line**: the text at the top
+  of the editor is at the top of the preview. It went by how far down the file
+  you were, which drifted wherever an image, a table or a code block is drawn
+  taller or shorter than it is written.
+
 ## [0.37.0] - 2026-12-26
 
 ### Added

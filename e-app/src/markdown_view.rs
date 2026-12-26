@@ -1,17 +1,21 @@
-//! Markdown preview (⌘⇧M): live, beside the editor, following its scroll.
+//! Markdown preview (⌘⇧M): live, beside the editor, following its scroll line
+//! by line (`markdown_scroll`).
 //!
 //! Blocks come from `e_core::markdown`; this draws them with native views —
-//! selectable rich text, code blocks with Copy, tables, task boxes, local
-//! images — and makes links clickable: a URL opens in the browser, a relative
-//! `.md` in the editor. `markdown_body_selectable` renders Markdown anywhere
-//! else (agent replies, panels).
+//! selectable rich text, code blocks with Copy, tables, task boxes that tick
+//! the text they are drawn from, local images — and makes links clickable: a
+//! URL opens in the browser, a relative `.md` in the editor.
+//! `markdown_body_selectable` renders Markdown anywhere else (agent replies,
+//! panels).
 
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use floem::kurbo::Point;
 use floem::peniko::Color;
-use floem::reactive::{RwSignal, SignalGet, SignalUpdate};
+use floem::reactive::{RwSignal, SignalGet, SignalUpdate, SignalWith};
 use floem::text::{
     Align, Attrs, AttrsList, FamilyOwned, LineHeightValue, Style as TextStyle, TextLayout, Weight,
 };
@@ -20,11 +24,14 @@ use floem::views::{
     dyn_container, dyn_stack, empty, img, label, rich_text, scroll, stack, stack_from_iter,
     Decorators,
 };
-use floem::{AnyView, IntoView};
+use floem::{AnyView, IntoView, View, ViewId};
 
 use e_core::language::Language;
-use e_core::markdown::{self, heading_size, Block, Callout, Cell, ColumnAlign, Span};
+use e_core::markdown::{
+    self, heading_size, Block, Callout, Cell as TableCell, ColumnAlign, Span, Task,
+};
 
+use crate::markdown_scroll::{synced, Anchors, EditorView, Follow};
 use crate::state::AppState;
 use crate::theme;
 
@@ -33,6 +40,44 @@ use crate::theme;
 struct Ctx {
     base: Option<PathBuf>,
     on_link: Rc<dyn Fn(&str)>,
+    /// The boxes that can be ticked; none in a text that isn't a file's.
+    boxes: Option<Boxes>,
+}
+
+/// The task boxes of a preview, each with its view.
+#[derive(Clone)]
+struct Boxes {
+    /// Called with where in the source the clicked box's mark is.
+    on_tick: Rc<dyn Fn(usize)>,
+    drawn: Rc<RefCell<Vec<(Task, ViewId)>>>,
+}
+
+/// The preview on screen.
+#[derive(Clone)]
+pub struct Shown {
+    pane: ViewId,
+    anchors: Rc<RefCell<Anchors>>,
+    follow: Rc<RefCell<Follow>>,
+    boxes: Rc<RefCell<Vec<(Task, ViewId)>>>,
+}
+
+impl Shown {
+    /// For `ui_state`: the source line (1-based) at the top, and where in the
+    /// window the preview and its task boxes are.
+    pub fn describe(&self) -> serde_json::Value {
+        let rect = |id: ViewId| {
+            let r = id.layout_rect();
+            [r.x0, r.y0, r.x1, r.y1]
+        };
+        serde_json::json!({
+            "line": self.anchors.borrow().line_at(self.follow.borrow().y()) + 1.0,
+            "rect": rect(self.pane),
+            "tasks": self.boxes.borrow().iter().map(|(task, id)| serde_json::json!({
+                "checked": task.checked,
+                "rect": rect(*id),
+            })).collect::<Vec<_>>(),
+        })
+    }
 }
 
 fn code_color() -> Color {
@@ -145,6 +190,49 @@ fn inline_aligned(
         })
 }
 
+fn plain(text: String) -> Span {
+    Span {
+        text,
+        bold: false,
+        italic: false,
+        code: false,
+        link: false,
+        strike: false,
+        href: None,
+    }
+}
+
+/// A task: its box, which ticks the text it is drawn from, and what to do.
+fn task_item(task: Task, spans: Vec<Span>, indent: f64, ctx: &Ctx) -> AnyView {
+    let glyph = [plain(if task.checked { "☑" } else { "☐" }.to_string())];
+    let tick = rich_text(move || layout(&glyph, 14.0, false, ColumnAlign::Left)).style(|s| {
+        // The two glyphs aren't equally wide.
+        s.width(22.0)
+            .flex_shrink(0.0_f32)
+            .justify_center()
+            .margin_right(4.0)
+            .border_radius(4.0)
+    });
+    let tick = match &ctx.boxes {
+        Some(boxes) => {
+            boxes.drawn.borrow_mut().push((task, tick.id()));
+            let on_tick = boxes.on_tick.clone();
+            tick.style(|s| {
+                s.cursor(floem::style::CursorStyle::Pointer)
+                    .hover(|s| s.background(theme::bg_hover()))
+            })
+            .on_click_stop(move |_| on_tick(task.at))
+            .into_any()
+        }
+        None => tick.into_any(),
+    };
+    let text = inline(spans, 14.0, false, ctx)
+        .style(|s| s.flex_basis(0.0).flex_grow(1.0_f32).min_width(0.0));
+    stack((tick, text))
+        .style(move |s| s.width_full().items_start().padding_left(indent))
+        .into_any()
+}
+
 fn block_view(block: Block, ctx: Ctx) -> AnyView {
     match block {
         Block::Heading(level, spans) => inline(spans, heading_size(level), true, &ctx)
@@ -160,25 +248,15 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
             task,
             mut spans,
         } => {
-            let marker = match (task, number) {
-                (Some(true), _) => "☑  ".to_string(),
-                (Some(false), _) => "☐  ".to_string(),
-                (None, Some(n)) => format!("{n}.  "),
-                (None, None) => "•  ".to_string(),
-            };
-            spans.insert(
-                0,
-                Span {
-                    text: marker,
-                    bold: false,
-                    italic: false,
-                    code: false,
-                    link: false,
-                    strike: false,
-                    href: None,
-                },
-            );
             let indent = depth.saturating_sub(1) as f64 * 18.0;
+            if let Some(task) = task {
+                return task_item(task, spans, indent, &ctx);
+            }
+            let marker = match number {
+                Some(n) => format!("{n}.  "),
+                None => "•  ".to_string(),
+            };
+            spans.insert(0, plain(marker));
             inline(spans, 14.0, false, &ctx)
                 .style(move |s| s.width_full().padding_left(indent))
                 .into_any()
@@ -309,7 +387,7 @@ fn quote(callout: Option<Callout>, blocks: Vec<Block>, ctx: &Ctx) -> AnyView {
 }
 
 /// What a table cell holds, on its column's side.
-fn cell_view(cell: Cell, bold: bool, align: ColumnAlign, ctx: &Ctx) -> AnyView {
+fn cell_view(cell: TableCell, bold: bool, align: ColumnAlign, ctx: &Ctx) -> AnyView {
     let blocks = cell.into_iter().map(|block| match block {
         Block::Paragraph(spans) => inline_aligned(spans, 13.0, bold, align, ctx)
             .style(move |s| {
@@ -338,8 +416,13 @@ fn cell_view(cell: Cell, bold: bool, align: ColumnAlign, ctx: &Ctx) -> AnyView {
 }
 
 /// A table: the header row bold on the panel colour, cells sharing the width.
-fn table(align: Vec<ColumnAlign>, header: Vec<Cell>, rows: Vec<Vec<Cell>>, ctx: &Ctx) -> AnyView {
-    let row_view = |cells: Vec<Cell>, bold: bool, ctx: &Ctx| -> AnyView {
+fn table(
+    align: Vec<ColumnAlign>,
+    header: Vec<TableCell>,
+    rows: Vec<Vec<TableCell>>,
+    ctx: &Ctx,
+) -> AnyView {
+    let row_view = |cells: Vec<TableCell>, bold: bool, ctx: &Ctx| -> AnyView {
         let cells: Vec<AnyView> = cells
             .into_iter()
             .enumerate()
@@ -465,6 +548,7 @@ pub fn markdown_body_selectable(text: &str) -> impl IntoView {
     let ctx = Ctx {
         base: None,
         on_link: Rc::new(open_external_link),
+        boxes: None,
     };
     dyn_stack(
         move || blocks.clone().into_iter().enumerate().collect::<Vec<_>>(),
@@ -488,20 +572,30 @@ fn is_markdown(state: AppState) -> bool {
         .unwrap_or(false)
 }
 
-/// How far down the active editor is scrolled, 0..=1, so the preview can
-/// follow.
-fn editor_scroll_fraction(state: AppState) -> f64 {
-    let Some(buf) = state.active_buffer() else {
-        return 0.0;
-    };
-    let Some(ed) = buf.editor.get() else {
-        return 0.0;
-    };
+/// What the editor shows of its text.
+fn editor_view(ed: &floem::views::editor::Editor) -> EditorView {
     let vp = ed.viewport.get();
     let line_h = (ed.line_height(0) as f64).max(1.0);
+    // The row at the top, of the many a wrapped line can have.
+    let line = ed.screen_lines.with(|lines| {
+        lines
+            .iter_line_info()
+            .take_while(|row| row.vline_y <= vp.y0)
+            .last()
+            .map_or(vp.y0 / line_h, |row| {
+                let rows = row.vline_info.line_count.max(1) as f64;
+                let at = row.vline_info.rvline;
+                let into = ((vp.y0 - row.vline_y) / line_h).clamp(0.0, 1.0);
+                at.line as f64 + (at.line_index as f64 + into) / rows
+            })
+    });
     let total = (ed.last_vline().get() + 1) as f64 * line_h;
-    let max = (total - vp.height()).max(1.0);
-    (vp.y0 / max).clamp(0.0, 1.0)
+    EditorView {
+        line,
+        y: vp.y0,
+        max: total - vp.height(),
+        height: vp.height(),
+    }
 }
 
 impl AppState {
@@ -546,7 +640,10 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
     // every keystroke, and not on caret moves, which bump `cache_rev` too.
     // Each render re-parses the document and rebuilds every block.
     let rendered = RwSignal::new(0u64);
-    let pending = Rc::new(std::cell::Cell::new(0u64));
+    let pending = Rc::new(Cell::new(0u64));
+    // A box was clicked: show it ticked at once.
+    let ticked = Rc::new(Cell::new(false));
+    let at_once = ticked.clone();
     floem::reactive::create_effect(move |last: Option<(u64, u64)>| {
         use floem::views::editor::text::Document;
         let Some(b) = state.active_buffer() else {
@@ -558,7 +655,8 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
             let g = pending.get() + 1;
             pending.set(g);
             let pending = pending.clone();
-            floem::action::exec_after(std::time::Duration::from_millis(180), move |_| {
+            let pause = if at_once.take() { 0 } else { 180 };
+            floem::action::exec_after(std::time::Duration::from_millis(pause), move |_| {
                 if pending.get() == g {
                     rendered.update(|r| *r += 1);
                 }
@@ -567,6 +665,9 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
         now
     });
 
+    // Where the preview is, for the buffer it was last built for.
+    let place: Rc<RefCell<(u64, Rc<RefCell<Follow>>)>> = Rc::default();
+
     dyn_container(
         move || {
             let on = visible();
@@ -574,7 +675,9 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
             (on, rendered.get(), id)
         },
         move |(on, _rev, _id)| {
+            state.editor.md_shown.set(None);
             if !on {
+                place.take();
                 return empty().into_any();
             }
             let Some(buf) = state.active_buffer() else {
@@ -590,13 +693,43 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
                 .as_ref()
                 .and_then(|p| p.parent().map(Path::to_path_buf));
             let link_base = base.clone();
+            let text: Rc<str> = text.into();
+            let drawn: Rc<RefCell<Vec<(Task, ViewId)>>> = Rc::default();
+            let boxes = Boxes {
+                on_tick: {
+                    let (text, ticked) = (text.clone(), ticked.clone());
+                    Rc::new(move |at| {
+                        ticked.set(true);
+                        state.markdown_flip_task(&text, at);
+                        ticked.set(false);
+                        // The click took the keyboard: ⌘Z is the editor's.
+                        state.editor.focus_pulse.update(|n| *n += 1);
+                    })
+                },
+                drawn: drawn.clone(),
+            };
             let ctx = Ctx {
                 base,
                 on_link: Rc::new(move |href| {
                     state.follow_markdown_link(href, link_base.as_deref())
                 }),
+                boxes: Some(boxes),
             };
-            let blocks = markdown::parse(&text);
+            let (blocks, sources): (Vec<Block>, Vec<Range<usize>>) =
+                markdown::parse_placed(&text).into_iter().unzip();
+            let lines = text.split('\n').count();
+
+            let follow = {
+                let mut place = place.borrow_mut();
+                if place.0 != buf.id {
+                    *place = (buf.id, Rc::default());
+                }
+                place.1.borrow_mut().rebuilt();
+                place.1.clone()
+            };
+            let anchors: Rc<RefCell<Anchors>> = Rc::default();
+            // Bumped when the blocks have been laid out.
+            let laid_out = RwSignal::new(0u64);
 
             let list = dyn_stack(
                 move || blocks.clone().into_iter().enumerate().collect::<Vec<_>>(),
@@ -610,11 +743,45 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
                     .gap(10.0)
                     .padding(28.0)
             });
+            let list_id = list.id();
+            let list = list.on_resize({
+                let anchors = anchors.clone();
+                move |rect| {
+                    let drawn = list_id.children().into_iter().map(|id| {
+                        let l = id.get_layout().unwrap_or_default();
+                        let top = l.location.y as f64;
+                        (top, top + l.size.height as f64)
+                    });
+                    *anchors.borrow_mut() =
+                        Anchors::new(sources.iter().cloned().zip(drawn), lines, rect.height());
+                    laid_out.update(|n| *n += 1);
+                }
+            });
 
-            scroll(list)
-                .style(|s| s.size_full().background(theme::bg()))
-                // A percentage (0–100), not a fraction.
-                .scroll_to_percent(move || editor_scroll_fraction(state) as f32 * 100.0)
+            let view = scroll(list);
+            let pane = view.id();
+            // How far the preview can scroll.
+            let max = move || {
+                let height = |id: ViewId| id.get_size().unwrap_or_default().height;
+                (height(list_id) - height(pane)).max(0.0)
+            };
+            state.editor.md_shown.set(Some(Shown {
+                pane,
+                anchors: anchors.clone(),
+                follow: follow.clone(),
+                boxes: drawn,
+            }));
+            let scrolled = follow.clone();
+            view.style(|s| s.size_full().background(theme::bg()))
+                .on_scroll(move |shown| scrolled.borrow_mut().scrolled(shown.y0, max()))
+                .scroll_to(move || {
+                    let ed = editor_view(&buf.editor.get()?);
+                    if laid_out.get() == 0 {
+                        return None;
+                    }
+                    let y = synced(&anchors.borrow(), ed, max());
+                    Some(Point::new(0.0, follow.borrow_mut().place(ed.y, y, max())))
+                })
                 .into_any()
         },
     )

@@ -640,6 +640,8 @@ pub struct EditorArea {
     pub last_edit: floem::reactive::RwSignal<u128>,
     /// Markdown reading-mode preview toggle.
     pub md_preview: floem::reactive::RwSignal<bool>,
+    /// What the preview shows, while it is on screen.
+    pub md_shown: floem::reactive::RwSignal<Option<crate::markdown_view::Shown>>,
     /// Git diff reading-mode toggle.
     pub diff_open: floem::reactive::RwSignal<bool>,
     /// File-comparison panel: `(left name, right name, diff lines)` when open.

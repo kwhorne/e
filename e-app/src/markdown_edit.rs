@@ -175,6 +175,28 @@ pub fn toggle_task(line: &str) -> String {
     format!("{indent}- [ ] {rest}")
 }
 
+/// What to write at byte `at` of `now` to tick or clear the task box there, if
+/// its line still reads as in `drawn`, the text its box was drawn from. (Not
+/// if the text has moved since: that would write into something else.)
+pub fn flip_mark(drawn: &str, now: &str, at: usize) -> Option<&'static str> {
+    // The line, without the mark.
+    fn around(text: &str, at: usize) -> Option<(&str, &str)> {
+        let (before, after) = (text.get(..at)?, text.get(at + 1..)?);
+        Some((
+            before.rsplit('\n').next().unwrap_or(before),
+            after.split('\n').next().unwrap_or(after),
+        ))
+    }
+    if around(drawn, at)? != around(now, at)? {
+        return None;
+    }
+    match now.as_bytes()[at] {
+        b'x' | b'X' => Some(" "),
+        b' ' | b'\t' => Some("x"),
+        _ => None,
+    }
+}
+
 /// A link from the selection and (when it looks like one) the clipboard URL:
 /// the replacement and the caret's range inside it — on the URL when there is
 /// none to fill in, after the link otherwise.
@@ -332,6 +354,20 @@ impl AppState {
         });
     }
 
+    /// Tick or clear the task box whose mark is at byte `at` of the active
+    /// Markdown file, as clicked in a preview of `drawn`. The caret stays.
+    pub fn markdown_flip_task(&self, drawn: &str, at: usize) {
+        let Some(buf) = self.markdown_buffer() else {
+            return;
+        };
+        let text = buf.doc.text().to_string();
+        let Some(mark) = flip_mark(drawn, &text, at) else {
+            return;
+        };
+        let mut it = std::iter::once((Selection::region(at, at + 1), mark));
+        buf.doc.edit(&mut it, EditType::Other);
+    }
+
     /// Toggle the task box on the caret's line.
     pub fn markdown_toggle_task(&self) {
         let Some(buf) = self.markdown_buffer() else {
@@ -364,6 +400,23 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clicked_box_flips_only_the_mark_it_was_drawn_from() {
+        let drawn = "- [ ] å\n- [x] b\n> 1. [X] c";
+        let at = |mark: &str| drawn.find(mark).unwrap() + 1;
+        assert_eq!(flip_mark(drawn, drawn, at("[ ]")), Some("x"));
+        assert_eq!(flip_mark(drawn, drawn, at("[x]")), Some(" "));
+        assert_eq!(flip_mark(drawn, drawn, at("[X]")), Some(" "));
+        // Ticked already, with the preview yet to show it; and another line
+        // changed without moving this one.
+        assert_eq!(flip_mark(drawn, "- [x] å\n", at("[ ]")), Some(" "));
+        assert_eq!(flip_mark(drawn, "- [x] å\n- [x] b", at("[x]")), Some(" "));
+        // The text has moved, or gone.
+        assert_eq!(flip_mark(drawn, &format!("æ\n{drawn}"), at("[x]")), None);
+        assert_eq!(flip_mark(drawn, "- [ ] å\n- [x] other", at("[x]")), None);
+        assert_eq!(flip_mark(drawn, "", at("[ ]")), None);
+    }
 
     #[test]
     fn lists_continue_and_end() {

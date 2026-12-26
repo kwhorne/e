@@ -2128,6 +2128,7 @@ impl AppState {
                 focus_pulse: RwSignal::new(0),
                 last_edit: RwSignal::new(0),
                 md_preview: RwSignal::new(false),
+                md_shown: RwSignal::new(None),
                 diff_open: RwSignal::new(false),
                 file_diff: RwSignal::new(None),
                 undo_open: RwSignal::new(false),

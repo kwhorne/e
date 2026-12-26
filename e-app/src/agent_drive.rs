@@ -204,6 +204,17 @@ impl AppState {
                     (l + 1, c + 1)
                 })
                 .unwrap_or((0, 0));
+            // The first line in sight, 1-based.
+            let top = b.editor.get_untracked().and_then(|ed| {
+                let y0 = ed.viewport.get_untracked().y0;
+                ed.screen_lines.with_untracked(|lines| {
+                    lines
+                        .iter_line_info()
+                        .take_while(|row| row.vline_y <= y0)
+                        .last()
+                        .map(|row| row.vline_info.rvline.line + 1)
+                })
+            });
             // What the gutter and the line ends show, by 1-based line.
             let mut breakpoints: Vec<usize> = b.bp_marks.borrow().iter().map(|l| l + 1).collect();
             breakpoints.sort_unstable();
@@ -231,6 +242,7 @@ impl AppState {
                 "path": b.file.path,
                 "line": line,
                 "col": col,
+                "top": top,
                 "dirty": b.dirty.get_untracked(),
                 "length": b.doc.text().len(),
                 "breakpoints": breakpoints,
@@ -343,6 +355,7 @@ impl AppState {
             "code_actions": code_actions,
             "editor": editor,
             "panes": panes,
+            "preview": self.editor.md_shown.with_untracked(|p| p.as_ref().map(|p| p.describe())),
             "tests_on_save": tests_on_save,
             "migration_drift": self.migrations.drift.get_untracked().map(|d| json!({
                 "pending": d.pending,

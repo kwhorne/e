@@ -85,6 +85,7 @@ mod lsp_registry;
 mod macos_open;
 mod map;
 mod markdown_edit;
+mod markdown_scroll;
 mod markdown_view;
 mod migrations;
 mod model_wizard;

@@ -159,6 +159,7 @@ pub fn dispatch(state: AppState, id: &str) -> bool {
         "md-code" => state.markdown_code(),
         "md-link" => state.markdown_link(),
         "md-task" => state.markdown_toggle_task(),
+        "md-format-table" => state.markdown_format_table(),
         "theme" => state.toggle_theme(),
         "zoom-in" => state.zoom(1),
         "zoom-out" => state.zoom(-1),

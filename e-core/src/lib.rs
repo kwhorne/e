@@ -11,5 +11,6 @@ pub mod git;
 pub mod github;
 pub mod language;
 pub mod markdown;
+pub mod markdown_table;
 pub mod syntax;
 pub mod undotree;

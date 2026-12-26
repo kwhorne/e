@@ -1368,6 +1368,7 @@ dependencies = [
  "tree-sitter-sequel",
  "tree-sitter-svelte-ng",
  "tree-sitter-typescript",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]

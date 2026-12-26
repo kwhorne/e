@@ -354,6 +354,36 @@ impl AppState {
         });
     }
 
+    /// Line up the table the caret is in, as one step to undo.
+    pub fn markdown_format_table(&self) {
+        let Some(buf) = self.markdown_buffer() else {
+            Self::notify("Format Table works on Markdown files");
+            return;
+        };
+        let Some(editor) = buf.editor.get_untracked() else {
+            return;
+        };
+        let text = buf.doc.text().to_string();
+        let caret = editor.cursor.get_untracked().offset();
+        let Some(new) = e_core::markdown_table::format_table(&text, caret) else {
+            Self::notify("Put the caret in a table to format it");
+            return;
+        };
+        if text[new.range.clone()] == new.text {
+            return;
+        }
+        let mut it = std::iter::once((
+            Selection::region(new.range.start, new.range.end),
+            new.text.as_str(),
+        ));
+        buf.doc.edit(&mut it, EditType::Other);
+        editor.cursor.set(Cursor::new(
+            CursorMode::Insert(Selection::caret(new.caret)),
+            None,
+            None,
+        ));
+    }
+
     /// Tick or clear the task box whose mark is at byte `at` of the active
     /// Markdown file, as clicked in a preview of `drawn`. The caret stays.
     pub fn markdown_flip_task(&self, drawn: &str, at: usize) {

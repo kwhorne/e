@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Markdown: Format Table** in the command palette lines up the table the
+  caret is in: the pipes under one another, each cell on its column's side,
+  short rows filled in. The caret stays in its cell.
+
 ## [0.38.0] - 2026-12-26
 
 ### Added

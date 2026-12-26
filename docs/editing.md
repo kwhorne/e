@@ -58,7 +58,9 @@ fenced code block Enter is a plain newline. **`⌘B`** and **`⌘I`** wrap the
 selection in `**`/`_`, or unwrap it when pressed again, **`⌘K`** makes a
 link from the selection, using the clipboard when it holds a URL, and
 **`⌘⇧X`** toggles the task box on the line. Typing `` ` `` with a selection
-wraps it in a code span.
+wraps it in a code span. **Markdown: Format Table** in the command palette
+(`⌘⇧P`) lines up the table the caret is in: the pipes under one another, each
+cell on its column's side and short rows filled in.
 
 ## Line operations
 

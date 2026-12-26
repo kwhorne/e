@@ -131,6 +131,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("md-code", "Markdown: Inline Code"),
     ("md-link", "Markdown: Link (⌘K)"),
     ("md-task", "Markdown: Toggle Task Checkbox (⌘⇧X)"),
+    ("md-format-table", "Markdown: Format Table"),
     ("diff", "Show Git Diff vs HEAD"),
     ("compare-file", "Compare Active File With…"),
     ("select-all-occurrences", "Select All Occurrences"),

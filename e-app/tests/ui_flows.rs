@@ -852,6 +852,46 @@ fn writing_markdown_toggles_bold_and_leaves_code_alone() {
     );
 }
 
+/// Format Table lines up the table the caret is in, as one step to undo.
+#[test]
+#[ignore = "opens a window; run with --ignored"]
+fn a_markdown_table_is_lined_up_around_the_caret() {
+    let app = App::launch(json!({}));
+    let notes = app.file("TABLE.md");
+    let text = "Prices\n\n|Item|Price|\n|-|-:|\n|Apple|1|\n|Fig|1200|\n";
+    std::fs::write(&notes, text).unwrap();
+    app.open("TABLE.md");
+    let saved = |what: &str, expected: &str| {
+        app.keys(&["cmd+s"]);
+        let start = Instant::now();
+        while std::fs::read_to_string(&notes).unwrap() != expected {
+            assert!(start.elapsed() < PATIENCE, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    // Outside the table there is nothing to do.
+    app.caret_to(1);
+    app.command("md-format-table");
+    app.wait_for("the reason", |s| {
+        s["toasts"].to_string().contains("caret in a table")
+    });
+    app.caret_to(6);
+    app.keys(&["cmd+right"]);
+    app.command("md-format-table");
+    saved(
+        "lined up",
+        "Prices\n\n| Item  | Price |\n| ----- | ----: |\n| Apple |     1 |\n| Fig   |  1200 |\n",
+    );
+    // Still after the 1200, before its pipe.
+    let s = app.state();
+    assert_eq!(
+        (&s["editor"]["line"], &s["editor"]["col"]),
+        (&json!(6), &json!(16))
+    );
+    app.keys(&["cmd+z"]);
+    saved("undone", text);
+}
+
 /// The Markdown preview keeps to the editor's lines, and its task boxes tick
 /// the text: undone with ⌘Z, and without the preview losing its place.
 #[test]

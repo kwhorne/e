@@ -850,6 +850,20 @@ fn writing_markdown_toggles_bold_and_leaves_code_alone() {
         "the next item",
         "word\n\n- a\n- d\n\n```yaml\n- b\nc\n```\n",
     );
+    // In the middle of an item, and of a line of code. (Saving trims the
+    // space after a marker with nothing behind it.)
+    app.keys(&["left", "enter"]);
+    app.type_text("e");
+    saved(
+        "the item split",
+        "word\n\n- a\n-\n- ed\n\n```yaml\n- b\nc\n```\n",
+    );
+    app.caret_to(8);
+    app.keys(&["cmd+right", "left", "enter"]);
+    saved(
+        "the code split",
+        "word\n\n- a\n-\n- ed\n\n```yaml\n-\nb\nc\n```\n",
+    );
 }
 
 /// Format Table lines up the table the caret is in, as one step to undo.

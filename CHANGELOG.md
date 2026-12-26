@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Addresses in the text are links in the Markdown preview**: `https://…` and
+  `www.…`, without the full stop or the parenthesis after them.
+- **Enter in the middle of a Markdown list item, task or quote splits it**: what
+  comes after the caret gets a marker of its own.
+
 ## [0.40.0] - 2026-12-26
 
 ### Added

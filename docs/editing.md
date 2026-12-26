@@ -44,7 +44,8 @@ updates as you type: headings, paragraphs, quotes, bulleted, numbered and task l
 tables with their columns aligned (`:--`, `:-:`, `--:`) and images in their
 cells, GitHub's callouts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`,
 `[!CAUTION]`), line breaks (`<br>` or two trailing spaces), horizontal rules,
-struck-through text, links (click to open — a URL in the browser, a relative
+struck-through text, links (click to open — a URL in the browser, also one
+written out as `https://…` or `www.…`, a relative
 `.md` in the editor, `#a-heading` in the preview and `other.md#a-heading` at
 that heading), footnotes (`[^1]`, gathered at the end as on GitHub, which leaves
 out the ones nothing refers to), `<details>` that open and close with a click,
@@ -56,7 +57,8 @@ there until you scroll the editor. Text in the preview is selectable. The previe
 leaves it alone.
 
 Writing: **Enter** at the end of a list item, task or quote starts the next
-one (numbered lists count on); Enter on an empty item ends the list. In a
+one (numbered lists count on), and in the middle of one moves the rest to an
+item of its own; Enter on an empty item ends the list. In a
 fenced code block Enter is a plain newline. **`⌘B`** and **`⌘I`** wrap the
 selection in `**`/`_`, or unwrap it when pressed again, **`⌘K`** makes a
 link from the selection, using the clipboard when it holds a URL, and

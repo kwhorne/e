@@ -25,17 +25,23 @@ pub enum Continuation {
     End { marker_len: usize },
 }
 
-/// The prefix a line starts with, if it is a list item, a task or a quote:
-/// `(prefix as written, indent, is the rest of the line empty)`.
-fn list_prefix(line: &str) -> Option<(String, bool)> {
+/// What a line starts with, if it is a list item, a task or a quote: how many
+/// bytes of it, the prefix for the next one, and whether nothing comes after.
+fn list_prefix(line: &str) -> Option<(usize, String, bool)> {
+    let (next, rest) = next_prefix(line)?;
+    Some((line.len() - rest.len(), next, rest.trim().is_empty()))
+}
+
+/// The prefix for the item after `line`, and what `line` has after its own.
+fn next_prefix(line: &str) -> Option<(String, &str)> {
     let indent_len = line.len() - line.trim_start().len();
     let (indent, rest) = line.split_at(indent_len);
     // Quote: `> `
     if let Some(after) = rest.strip_prefix("> ") {
-        return Some((format!("{indent}> "), after.trim().is_empty()));
+        return Some((format!("{indent}> "), after));
     }
     if rest == ">" {
-        return Some((format!("{indent}> "), true));
+        return Some((format!("{indent}> "), ""));
     }
     // Task or bullet: `- [ ] `, `- [x] `, `- `, `* `, `+ `
     for bullet in ['-', '*', '+'] {
@@ -54,12 +60,9 @@ fn list_prefix(line: &str) -> Option<(String, bool)> {
                 }
             })
         {
-            return Some((
-                format!("{indent}{bullet} [ ] "),
-                task_rest.trim().is_empty(),
-            ));
+            return Some((format!("{indent}{bullet} [ ] "), task_rest));
         }
-        return Some((format!("{indent}{bullet} "), after.trim().is_empty()));
+        return Some((format!("{indent}{bullet} "), after));
     }
     // Ordered: `1. ` or `1) `
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -71,7 +74,7 @@ fn list_prefix(line: &str) -> Option<(String, bool)> {
                 .and_then(|r| r.strip_prefix(' '))
             {
                 let n: u64 = digits.parse().unwrap_or(0);
-                return Some((format!("{indent}{}{sep} ", n + 1), after.trim().is_empty()));
+                return Some((format!("{indent}{}{sep} ", n + 1), after));
             }
         }
     }
@@ -81,7 +84,7 @@ fn list_prefix(line: &str) -> Option<(String, bool)> {
 /// Enter on `line` (the caret is at its end): continue the list, end it, or
 /// `None` for a plain newline.
 pub fn continue_list(line: &str) -> Option<Continuation> {
-    let (prefix, empty) = list_prefix(line)?;
+    let (_, prefix, empty) = list_prefix(line)?;
     if empty {
         // The marker as written on this line, not the next one's.
         let indent_len = line.len() - line.trim_start().len();
@@ -93,8 +96,36 @@ pub fn continue_list(line: &str) -> Option<Continuation> {
     }
 }
 
-/// Whether Enter at `offset`, the end of a line `continue_list` would carry
-/// on, is a plain newline after all: `- x` in a fenced code block is code. A
+/// Enter at byte `at` of `line`, inside an item, task or quote: what comes after
+/// moves to one of its own. `None` for a plain newline: the caret is in the
+/// marker, or nothing comes after it.
+pub fn split_item(line: &str, at: usize) -> Option<Replacement> {
+    let (written, next, _) = list_prefix(line)?;
+    if at < written || line[at..].trim().is_empty() {
+        return None;
+    }
+    // The space it is split at is on neither line.
+    let start = line[written..at].trim_end().len() + written;
+    let end = line.len() - line[at..].trim_start().len();
+    if start == written && next.ends_with("[ ] ") {
+        // All of a task moves down, ticked or not: the new one is above it.
+        let above = format!("{next}\n{}", &line[..written]);
+        return Some(Replacement {
+            range: 0..end,
+            select: above.len()..above.len(),
+            text: above,
+        });
+    }
+    let text = format!("\n{next}");
+    Some(Replacement {
+        range: start..end,
+        select: text.len()..text.len(),
+        text,
+    })
+}
+
+/// Whether Enter at `offset`, in a line `continue_list` or `split_item` would
+/// carry on, is a plain newline after all: `- x` in a fenced code block is code. A
 /// `> ` still continues where the fence itself is quoted.
 fn is_code_line(text: &str, offset: usize) -> bool {
     let line_at = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
@@ -254,11 +285,27 @@ impl AppState {
             .find('\n')
             .map(|i| off + i)
             .unwrap_or(text.len());
-        // Only at the end of the line: mid-line Enter is a plain split.
-        if off != line_end {
-            return false;
-        }
         let line = &text[line_start..line_end];
+        if off != line_end {
+            let Some(split) = split_item(line, off - line_start) else {
+                return false;
+            };
+            if is_code_line(&text, off) {
+                return false;
+            }
+            let at = line_start + split.range.start;
+            let mut it = std::iter::once((
+                Selection::region(at, line_start + split.range.end),
+                split.text.as_str(),
+            ));
+            buf.doc.edit(&mut it, EditType::InsertNewline);
+            editor.cursor.set(Cursor::new(
+                CursorMode::Insert(Selection::caret(at + split.select.start)),
+                None,
+                None,
+            ));
+            return true;
+        }
         let continuation = continue_list(line);
         // Asked second: it reads the document, and most lines aren't lists.
         if continuation.is_some() && is_code_line(&text, off) {
@@ -430,6 +477,45 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_inside_an_item_splits_it() {
+        // `^` is the caret, before and after.
+        let split = |source: &str| -> Option<String> {
+            let at = source.find('^').unwrap();
+            let line = source.replacen('^', "", 1);
+            let new = split_item(&line, at)?;
+            let caret = new.range.start + new.select.start;
+            let mut out = line;
+            out.replace_range(new.range, &new.text);
+            out.insert(caret, '^');
+            Some(out)
+        };
+        for (before, after) in [
+            ("- one^ two", "- one\n- ^two"),
+            ("- one ^two", "- one\n- ^two"),
+            ("  * æ^øå", "  * æ\n  * ^øå"),
+            ("9. one^ two", "9. one\n10. ^two"),
+            ("3) a^b", "3) a\n4) ^b"),
+            ("> one^ two", "> one\n> ^two"),
+            ("- [x] one^ two", "- [x] one\n- [ ] ^two"),
+            // At its start the item moves down, its box as it was.
+            ("- ^one", "- \n- ^one"),
+            ("- [x] ^one", "- [ ] \n- [x] ^one"),
+        ] {
+            assert_eq!(split(before).as_deref(), Some(after), "{before}");
+        }
+        for plain in [
+            "-^ one",
+            "^- one",
+            "- [^x] one",
+            "1^. one",
+            "some^ text",
+            "- one^ ",
+        ] {
+            assert_eq!(split(plain), None, "{plain}");
+        }
+    }
 
     #[test]
     fn a_clicked_box_flips_only_the_mark_it_was_drawn_from() {

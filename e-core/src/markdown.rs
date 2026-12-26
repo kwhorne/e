@@ -288,7 +288,7 @@ impl Builder {
         spans.truncate(end);
         let start = spans.iter().position(|s| !blank(s)).unwrap_or(0);
         spans.drain(..start);
-        spans
+        link_urls(spans)
     }
 
     /// Open a quote or a table cell: what follows goes in blocks of its own.
@@ -864,6 +864,111 @@ fn parse_source(text: &str) -> (Flow, Vec<(String, usize)>) {
     b.push_footnotes();
 
     (b.flow, b.anchors)
+}
+
+/// Make the addresses written out in the text links, as GitHub does.
+fn link_urls(spans: Vec<Span>) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::with_capacity(spans.len());
+    let is_text = |s: &Span| !s.code && !s.link && s.text != "\n";
+    for span in spans {
+        // The parser hands over `a_b` in pieces, and an address can have a `_`.
+        match out.last_mut() {
+            Some(last)
+                if is_text(last)
+                    && is_text(&span)
+                    && (last.bold, last.italic, last.strike)
+                        == (span.bold, span.italic, span.strike) =>
+            {
+                last.text.push_str(&span.text)
+            }
+            _ => out.push(span),
+        }
+    }
+    let mut linked = Vec::with_capacity(out.len());
+    for span in out {
+        let urls = if is_text(&span) {
+            urls(&span.text)
+        } else {
+            Vec::new()
+        };
+        let mut from = 0;
+        for (at, href) in urls {
+            if from < at.start {
+                linked.push(Span {
+                    text: span.text[from..at.start].to_string(),
+                    ..span.clone()
+                });
+            }
+            from = at.end;
+            linked.push(Span {
+                text: span.text[at].to_string(),
+                link: true,
+                href: Some(href),
+                ..span.clone()
+            });
+        }
+        if from == 0 {
+            linked.push(span);
+        } else if from < span.text.len() {
+            linked.push(Span {
+                text: span.text[from..].to_string(),
+                ..span
+            });
+        }
+    }
+    linked
+}
+
+/// The `https://…`, `http://…` and `www.…` in some text, and what each links
+/// to. What ends a sentence or a parenthesis around one is not part of it.
+fn urls(text: &str) -> Vec<(Range<usize>, String)> {
+    let lower = text.to_ascii_lowercase();
+    let mut out: Vec<(Range<usize>, String)> = Vec::new();
+    let mut from = 0;
+    while from < text.len() {
+        let next = ["https://", "http://", "www."]
+            .into_iter()
+            .filter_map(|scheme| Some((from + lower[from..].find(scheme)?, scheme)))
+            .min();
+        let Some((start, scheme)) = next else { break };
+        let host = start + scheme.len();
+        from = host;
+        if text[..start].ends_with(char::is_alphanumeric) {
+            continue; // `awww.`
+        }
+        let end = text[start..]
+            .find(|c: char| c.is_whitespace() || c == '<')
+            .map_or(text.len(), |i| start + i);
+        let mut url = &text[start..end];
+        while let Some(last) = url.chars().last() {
+            let count = |c: char| url.matches(c).count();
+            let trailing = match last {
+                '?' | '!' | '.' | ',' | ':' | ';' | '*' | '_' | '~' | '\'' | '"' | '…' | '»'
+                | '”' | '’' => true,
+                ')' => count(')') > count('('),
+                ']' => count(']') > count('['),
+                _ => false,
+            };
+            if !trailing {
+                break;
+            }
+            url = &url[..url.len() - last.len_utf8()];
+        }
+        let end = start + url.len();
+        let named = text[host..].starts_with(char::is_alphanumeric);
+        // `www.example`: a name with a dot in it.
+        let dotted = scheme != "www." || text[host..end.max(host)].contains('.');
+        if end <= host || !named || !dotted {
+            continue;
+        }
+        let href = match scheme {
+            "www." => format!("http://{url}"),
+            _ => format!("{scheme}{}", &text[host..end]),
+        };
+        out.push((start..end, href));
+        from = end;
+    }
+    out
 }
 
 /// Unstyled text.
@@ -1482,6 +1587,63 @@ mod tests {
         assert_eq!(
             numbers("4. <details>\n   x\n   </details>\n"),
             [(1, Some(4))]
+        );
+    }
+
+    #[test]
+    fn addresses_in_the_text_are_links() {
+        let links = |s: &str| -> Vec<(String, String)> {
+            let blocks = parse(s);
+            let Some(Block::Paragraph(spans)) = blocks.first() else {
+                panic!("{blocks:?}")
+            };
+            // The text is as it was.
+            assert!(!spans.iter().any(|s| s.text.is_empty()), "{spans:?}");
+            spans
+                .iter()
+                .filter_map(|s| Some((s.text.clone(), s.href.clone()?)))
+                .collect()
+        };
+        for (source, url) in [
+            (
+                "see https://e.dev/a_b_c?x=1&y=2#z.",
+                "https://e.dev/a_b_c?x=1&y=2#z",
+            ),
+            ("(https://e.dev/x_(y))", "https://e.dev/x_(y)"),
+            ("http://localhost:8000/, ok", "http://localhost:8000/"),
+            ("**https://e.dev**!", "https://e.dev"),
+            ("«https://æ.no/ø»", "https://æ.no/ø"),
+        ] {
+            assert_eq!(
+                links(source),
+                [(url.to_string(), url.to_string())],
+                "{source}"
+            );
+        }
+        assert_eq!(
+            links("www.e.dev and HTTPS://E.dev"),
+            [
+                ("www.e.dev".to_string(), "http://www.e.dev".to_string()),
+                ("HTTPS://E.dev".to_string(), "https://E.dev".to_string()),
+            ]
+        );
+        for source in [
+            "`https://e.dev`",
+            "https:// and http://.",
+            "awww.cute.example",
+            "www.x",
+            "plain a_b text",
+        ] {
+            assert_eq!(links(source), [], "{source}");
+        }
+        // One that is a link already goes where it did.
+        assert_eq!(
+            links("[https://a.b](https://c.d)"),
+            [("https://a.b".to_string(), "https://c.d".to_string())]
+        );
+        assert_eq!(
+            text(&parse("a www.e.dev, b_c www.f.dev\n")[0]),
+            "a www.e.dev, b_c www.f.dev"
         );
     }
 

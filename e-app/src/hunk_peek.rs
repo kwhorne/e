@@ -40,7 +40,7 @@ pub struct HunkPeek {
 }
 
 impl AppState {
-    fn buffer_for(&self, path: &std::path::Path) -> Option<Buffer> {
+    pub(crate) fn buffer_for(&self, path: &std::path::Path) -> Option<Buffer> {
         self.editor.buffers.with_untracked(|bs| {
             bs.iter()
                 .find(|b| b.file.path.as_deref() == Some(path))

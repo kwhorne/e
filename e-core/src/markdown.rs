@@ -5,7 +5,9 @@
 //! READMEs are written in); ordered lists carry their numbers, links their
 //! targets, and images their source, so the renderer can draw all of it. Quotes
 //! and table cells hold blocks of their own: a list or an image inside one
-//! stays inside it. `parse_placed` also says which source lines each block is
+//! stays inside it, and so does what a `<details>` folds away. Headings carry the
+//! name GitHub gives them, for links to them; footnotes are gathered at the end.
+//! `parse_placed` also says which source lines each block is
 //! from, so a preview can scroll with the text.
 
 use std::ops::Range;
@@ -95,7 +97,8 @@ pub type Cell = Vec<Block>;
 /// A renderable block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
-    Heading(u8, Vec<Span>),
+    /// Its level, its text and the name links use for it (`#getting-started`).
+    Heading(u8, Vec<Span>, String),
     Paragraph(Vec<Span>),
     /// A quote, or a callout when it opens with `[!NOTE]` or one of its kin.
     Quote {
@@ -127,12 +130,51 @@ pub enum Block {
         /// The width an HTML `<img width="…">` asks for, in pixels.
         width: Option<u32>,
     },
+    /// HTML's `<details>`: a summary, and what it folds away.
+    Details {
+        open: bool,
+        summary: Vec<Span>,
+        blocks: Vec<Block>,
+    },
+    /// A footnote, at the end of the document. Its number is a link to it, with
+    /// `footnote_href` as its target; it ends with a link back to that.
+    Footnote {
+        number: usize,
+        blocks: Vec<Block>,
+    },
+}
+
+/// What a footnote's number links to. No heading has a `^` in its name.
+pub fn footnote_href(number: usize) -> String {
+    format!("#^{number}")
+}
+
+/// What the link back from a footnote is to.
+pub fn footnote_back_href(number: usize) -> String {
+    format!("#^back-{number}")
+}
+
+/// What a `Flow` is the inside of.
+#[derive(Default, PartialEq)]
+enum Within {
+    /// The document, a quote, a table cell or a footnote.
+    #[default]
+    Markdown,
+    /// A `<details>`, from this byte of the source, and its summary once read.
+    Details {
+        open: bool,
+        summary: Vec<Span>,
+        start: usize,
+    },
+    /// The `<summary>` of the one around it.
+    Summary,
 }
 
 /// The blocks of one container — the document, a quote or a table cell — and
 /// the lists open in it.
 #[derive(Default)]
 struct Flow {
+    within: Within,
     blocks: Vec<Block>,
     /// The bytes of the source each block is from.
     sources: Vec<Range<usize>>,
@@ -168,6 +210,21 @@ struct Builder {
     strike: bool,
     href: Option<String>,
     code_block: Option<(Language, String)>,
+    /// `<code>` in a `<details>`.
+    html_code: bool,
+    /// The HTML block being read, and which byte of the source each piece of it
+    /// starts at.
+    html: Option<(String, Vec<(usize, usize)>)>,
+    /// Ends of items and lists to come whose `Flow` has been closed already.
+    stray_items: usize,
+    stray_lists: usize,
+    /// The names that can be linked to, and where in the source they are.
+    anchors: Vec<(String, usize)>,
+    /// Footnotes by number: the labels referred to, in order.
+    cited: Vec<String>,
+    footnotes: Vec<(String, Vec<Block>, Range<usize>)>,
+    /// The label of each footnote being read.
+    labels: Vec<String>,
     heading: Option<u8>,
     /// Alt text collected while inside an image.
     image: Option<(String, String)>,
@@ -219,15 +276,7 @@ impl Builder {
             return;
         }
         // Unstyled, so that strikethrough doesn't strike the break itself.
-        self.spans.push(Span {
-            text: "\n".to_string(),
-            bold: false,
-            italic: false,
-            code: false,
-            link: false,
-            strike: false,
-            href: None,
-        });
+        self.spans.push(plain("\n"));
     }
 
     /// The pending inline text, without blank ends (a break before an image,
@@ -250,9 +299,227 @@ impl Builder {
 
     /// Close it again, and hand over its blocks.
     fn leave(&mut self) -> Vec<Block> {
+        while self.flow.within != Within::Markdown {
+            self.close_html();
+        }
+        self.leave_flow().blocks
+    }
+
+    fn leave_flow(&mut self) -> Flow {
         self.flush_paragraph();
         let outer = self.outer.pop().unwrap_or_default();
-        std::mem::replace(&mut self.flow, outer).blocks
+        std::mem::replace(&mut self.flow, outer)
+    }
+
+    /// An item that opens with something else than text has yet to show its
+    /// marker: `1. > quote`.
+    fn mark_item(&mut self) {
+        if self.flow.items_open > 0 && std::mem::take(&mut self.flow.unmarked) {
+            let item = Block::ListItem {
+                depth: self.flow.lists.len().max(1),
+                number: self.flow.item_number.take(),
+                task: self.flow.task.take(),
+                spans: Vec::new(),
+            };
+            self.flow.push(item, self.at.start..self.at.start);
+        }
+    }
+
+    /// Close the innermost `<summary>` or `<details>`, at its end tag or because
+    /// what it is in ends without one.
+    fn close_html(&mut self) {
+        (self.bold, self.italic, self.html_code) = (false, false, false);
+        let flow = self.leave_flow();
+        match flow.within {
+            Within::Markdown => {}
+            Within::Summary => {
+                if let Within::Details { summary, .. } = &mut self.flow.within {
+                    for block in flow.blocks {
+                        let (Block::Heading(_, spans, _)
+                        | Block::Paragraph(spans)
+                        | Block::ListItem { spans, .. }) = block
+                        else {
+                            continue;
+                        };
+                        if !summary.is_empty() {
+                            summary.push(plain(" "));
+                        }
+                        summary.extend(spans);
+                    }
+                }
+            }
+            Within::Details {
+                open,
+                summary,
+                start,
+            } => {
+                // `</details>` indented into an item: its end is still to come.
+                self.stray_items += flow.items_open;
+                self.stray_lists += flow.lists.len();
+                let details = Block::Details {
+                    open,
+                    summary,
+                    blocks: flow.blocks,
+                };
+                let end = self.at.end.max(start);
+                self.flow.push(details, start..end);
+            }
+        }
+    }
+
+    /// A piece of HTML: `<details>`, images and the names of places are shown
+    /// or kept; in a `<details>`, so are text and emphasis. The rest has no
+    /// native rendering and stays hidden. `source` says where in the source a
+    /// byte of it is.
+    fn html(&mut self, html: &str, source: impl Fn(usize) -> usize, inline: bool) {
+        let whole = self.at.clone();
+        for (piece, at) in html_pieces(html) {
+            self.at = source(at.start)..source(at.end).max(source(at.start));
+            let folded = self.flow.within != Within::Markdown;
+            let tag = match piece {
+                Piece::Tag(tag) => tag,
+                Piece::Text(text) => {
+                    if folded {
+                        self.html_text(text);
+                    }
+                    continue;
+                }
+            };
+            let (closing, name) = tag_name(tag);
+            if !closing {
+                let named =
+                    html_attr(tag, "id").or_else(|| html_attr(tag, "name").filter(|_| name == "a"));
+                if let Some(id) = named {
+                    self.anchors.push((id, self.at.start));
+                }
+            }
+            match name.as_str() {
+                "details" if !closing => {
+                    self.flush_paragraph();
+                    self.mark_item();
+                    self.enter();
+                    self.flow.within = Within::Details {
+                        open: has_attr(tag, "open"),
+                        summary: Vec::new(),
+                        start: self.at.start,
+                    };
+                }
+                "details" => {
+                    if self.flow.within == Within::Summary {
+                        self.close_html();
+                    }
+                    if folded {
+                        self.close_html();
+                    }
+                }
+                "summary" if !closing => {
+                    if matches!(self.flow.within, Within::Details { .. }) {
+                        self.enter();
+                        self.flow.within = Within::Summary;
+                    }
+                }
+                "summary" => {
+                    if self.flow.within == Within::Summary {
+                        self.close_html();
+                    }
+                }
+                "img" => {
+                    if let Some(src) = html_attr(tag, "src") {
+                        let alt = html_attr(tag, "alt").unwrap_or_default();
+                        let width = html_attr(tag, "width")
+                            .and_then(|w| w.trim_end_matches("px").parse().ok());
+                        self.flush_paragraph();
+                        self.flow
+                            .push(Block::Image { src, alt, width }, self.at.clone());
+                    }
+                }
+                "br" if inline || folded => self.push_break(),
+                "b" | "strong" if folded => self.bold = !closing,
+                "i" | "em" if folded => self.italic = !closing,
+                "code" | "kbd" if folded => self.html_code = !closing,
+                "a" | "span" | "sub" | "sup" | "small" | "u" | "s" | "del" | "ins" => {}
+                // A `<p>` or `<li>` starts on a line of its own.
+                _ if folded && !inline => self.flush_paragraph(),
+                _ => {}
+            }
+        }
+        self.at = whole;
+    }
+
+    /// Text between tags, where line breaks are spaces.
+    fn html_text(&mut self, text: &str) {
+        let mut out = String::new();
+        for c in text.chars() {
+            match c {
+                c if !c.is_whitespace() => out.push(c),
+                _ if !out.ends_with(' ') => out.push(' '),
+                _ => {}
+            }
+        }
+        for (entity, c) in [
+            ("&nbsp;", "\u{a0}"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&#39;", "'"),
+            ("&amp;", "&"),
+        ] {
+            out = out.replace(entity, c);
+        }
+        // The line break after a tag is not text.
+        let start = self.spans.is_empty();
+        self.push_text(if start { out.trim_start() } else { &out }, self.html_code);
+    }
+
+    /// The name GitHub gives a heading: `Getting started!` is
+    /// `getting-started`, and the second of the same name `getting-started-1`.
+    fn name_heading(&mut self, spans: &[Span]) -> String {
+        let name: String = spans
+            .iter()
+            .flat_map(|s| s.text.chars())
+            .flat_map(char::to_lowercase)
+            .filter_map(|c| match c {
+                ' ' | '\n' => Some('-'),
+                '-' | '_' => Some(c),
+                c => c.is_alphanumeric().then_some(c),
+            })
+            .collect();
+        let taken = |n: &str| self.anchors.iter().any(|(a, _)| a == n);
+        let mut unique = name.clone();
+        let mut n = 0;
+        while taken(&unique) {
+            n += 1;
+            unique = format!("{name}-{n}");
+        }
+        self.anchors.push((unique.clone(), self.at.start));
+        unique
+    }
+
+    /// The footnotes referred to, in order, below a rule. (GitHub leaves out
+    /// the others too.)
+    fn push_footnotes(&mut self) {
+        let cited = std::mem::take(&mut self.cited);
+        let mut footnotes = std::mem::take(&mut self.footnotes);
+        for (i, label) in cited.iter().enumerate() {
+            let Some(found) = footnotes.iter().position(|(l, _, _)| l == label) else {
+                continue;
+            };
+            let (_, mut blocks, source) = footnotes.swap_remove(found);
+            if i == 0 {
+                self.flow.push(Block::Rule, source.start..source.start);
+            }
+            let number = i + 1;
+            let back = Span {
+                link: true,
+                href: Some(footnote_back_href(number)),
+                ..plain("↩")
+            };
+            match blocks.last_mut() {
+                Some(Block::Paragraph(spans)) => spans.extend([plain(" "), back]),
+                _ => blocks.push(Block::Paragraph(vec![back])),
+            }
+            self.flow.push(Block::Footnote { number, blocks }, source);
+        }
     }
 
     /// Flush pending inline text as the block it belongs to.
@@ -305,15 +572,54 @@ impl Builder {
 }
 
 pub fn parse(text: &str) -> Vec<Block> {
-    parse_flow(text).blocks
+    parse_source(text).0.blocks
 }
 
-/// The blocks, each with the lines of `text` (0-based) it is from. An image in
-/// a paragraph shares its line with the text around it.
-pub fn parse_placed(text: &str) -> Vec<(Block, Range<usize>)> {
+/// A document and where it is in its source, in 0-based lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Placed {
+    /// The blocks and the lines each is from. An image in a paragraph shares
+    /// its line with the text around it.
+    pub blocks: Vec<(Block, Range<usize>)>,
+    /// What can be linked to — headings, and HTML with an `id` — and its line.
+    pub anchors: Vec<(String, usize)>,
+}
+
+impl Placed {
+    /// The line `#name` is a link to; `name` as it is in the link, escapes and
+    /// all.
+    pub fn line_of(&self, name: &str) -> Option<usize> {
+        let name = unescape(name);
+        let find = |n: &str| self.anchors.iter().find(|(a, _)| a == n).map(|(_, l)| *l);
+        find(&name).or_else(|| find(&name.to_lowercase()))
+    }
+}
+
+/// `%C3%B8` in a link is `ø`.
+pub fn unescape(link: &str) -> String {
+    let bytes = link.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |at: usize| (*bytes.get(at)? as char).to_digit(16);
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(a), Some(b)) => {
+                out.push((a * 16 + b) as u8);
+                i += 3;
+            }
+            (b, ..) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| link.to_string())
+}
+
+pub fn parse_placed(text: &str) -> Placed {
     let newlines: Vec<usize> = text.match_indices('\n').map(|(i, _)| i).collect();
     let line_of = |at: usize| newlines.partition_point(|n| *n < at);
-    let flow = parse_flow(text);
+    let (flow, anchors) = parse_source(text);
     let lines = flow.sources.into_iter().map(|source| {
         // Without the line breaks around it.
         let written = &text[source.clone()];
@@ -321,14 +627,22 @@ pub fn parse_placed(text: &str) -> Vec<(Block, Range<usize>)> {
         let end = source.start + written.trim_end().len();
         line_of(start)..line_of(end.max(start)) + 1
     });
-    flow.blocks.into_iter().zip(lines).collect()
+    Placed {
+        blocks: flow.blocks.into_iter().zip(lines).collect(),
+        anchors: anchors
+            .into_iter()
+            .map(|(a, at)| (a, line_of(at)))
+            .collect(),
+    }
 }
 
-fn parse_flow(text: &str) -> Flow {
+/// The document's blocks, and where in `text` what can be linked to is.
+fn parse_source(text: &str) -> (Flow, Vec<(String, usize)>) {
     let mut b = Builder::default();
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_GFM; // callouts
 
     // Where what the parser reads starts in `text`.
@@ -352,22 +666,15 @@ fn parse_flow(text: &str) -> Flow {
                 let spans = b.take_spans();
                 b.spans_at = None;
                 let level = b.heading.take().unwrap_or(1);
-                b.flow.push(Block::Heading(level, spans), b.at.clone());
+                let name = b.name_heading(&spans);
+                b.flow
+                    .push(Block::Heading(level, spans, name), b.at.clone());
             }
             Event::Start(Tag::Paragraph) => {}
             Event::End(TagEnd::Paragraph) => b.flush_paragraph(),
             Event::Start(Tag::BlockQuote(_)) => {
                 b.flush_paragraph();
-                // `1. > quote`: the item has no text to carry its number.
-                if b.flow.items_open > 0 && std::mem::take(&mut b.flow.unmarked) {
-                    let item = Block::ListItem {
-                        depth: b.flow.lists.len().max(1),
-                        number: b.flow.item_number.take(),
-                        task: b.flow.task.take(),
-                        spans: Vec::new(),
-                    };
-                    b.flow.push(item, b.at.start..b.at.start);
-                }
+                b.mark_item();
                 b.enter();
             }
             Event::End(TagEnd::BlockQuote(kind)) => {
@@ -384,6 +691,17 @@ fn parse_flow(text: &str) -> Flow {
                 b.flow.lists.push(start);
             }
             Event::End(TagEnd::List(_)) => {
+                // A `<details>` opened in the list and never closed.
+                while b.flow.within != Within::Markdown && b.flow.lists.is_empty() {
+                    if b.stray_lists > 0 {
+                        break;
+                    }
+                    b.close_html();
+                }
+                if b.stray_lists > 0 {
+                    b.stray_lists -= 1;
+                    continue;
+                }
                 b.flow.lists.pop();
             }
             Event::Start(Tag::Item) => {
@@ -408,6 +726,13 @@ fn parse_flow(text: &str) -> Flow {
             Event::End(TagEnd::Item) => {
                 // Items without an inner paragraph (tight lists) flush here.
                 b.flush_paragraph();
+                if b.stray_items > 0 {
+                    b.stray_items -= 1;
+                    continue;
+                }
+                while b.flow.within != Within::Markdown && b.flow.items_open == 0 {
+                    b.close_html();
+                }
                 b.flow.items_open = b.flow.items_open.saturating_sub(1);
             }
             Event::Start(Tag::CodeBlock(kind)) => {
@@ -424,14 +749,53 @@ fn parse_flow(text: &str) -> Flow {
                     b.flow.push(Block::Code { language, code }, b.at.clone());
                 }
             }
-            // READMEs centre their logo with raw HTML: show its `<img>`s.
-            // Other HTML has no native rendering and stays hidden.
-            Event::InlineHtml(html) if is_br(&html) => b.push_break(),
-            Event::Html(html) | Event::InlineHtml(html) => {
-                for (src, alt, width) in html_images(&html) {
-                    b.flush_paragraph();
-                    b.flow.push(Block::Image { src, alt, width }, b.at.clone());
+            // A tag can go on over several lines, which come one by one.
+            Event::Start(Tag::HtmlBlock) => {
+                b.flush_paragraph();
+                b.html = Some(Default::default());
+            }
+            Event::Html(html) => {
+                if let Some((all, pieces)) = b.html.as_mut() {
+                    pieces.push((all.len(), b.at.start));
+                    all.push_str(&html);
                 }
+            }
+            Event::End(TagEnd::HtmlBlock) => {
+                if let Some((html, pieces)) = b.html.take() {
+                    let source = |at: usize| {
+                        let i = pieces.partition_point(|p| p.0 <= at).saturating_sub(1);
+                        pieces.get(i).map_or(0, |p| p.1 + (at - p.0))
+                    };
+                    b.html(&html, source, false);
+                    b.flush_paragraph();
+                }
+            }
+            Event::InlineHtml(html) => {
+                let start = b.at.start;
+                b.html(&html, |at| start + at, true);
+            }
+            Event::FootnoteReference(label) => {
+                let label = label.to_lowercase();
+                let known = b.cited.iter().position(|l| *l == label);
+                let number = known.unwrap_or_else(|| {
+                    b.cited.push(label);
+                    b.cited.len() - 1
+                }) + 1;
+                b.extend_spans_at();
+                b.spans.push(Span {
+                    link: true,
+                    href: Some(footnote_href(number)),
+                    ..plain(&superscript(number))
+                });
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                b.labels.push(label.to_lowercase());
+                b.enter();
+            }
+            Event::End(TagEnd::FootnoteDefinition) => {
+                let blocks = b.leave();
+                let label = b.labels.pop().unwrap_or_default();
+                b.footnotes.push((label, blocks, b.at.clone()));
             }
             Event::Start(Tag::Emphasis) => b.italic = true,
             Event::End(TagEnd::Emphasis) => b.italic = false,
@@ -491,10 +855,36 @@ fn parse_flow(text: &str) -> Flow {
         }
     }
 
-    // Flush any trailing spans.
+    // Flush any trailing spans, and close any `<details>` left open.
+    b.at = text.len()..text.len();
     b.flush_paragraph();
+    while b.flow.within != Within::Markdown {
+        b.close_html();
+    }
+    b.push_footnotes();
 
-    b.flow
+    (b.flow, b.anchors)
+}
+
+/// Unstyled text.
+pub fn plain(text: &str) -> Span {
+    Span {
+        text: text.to_string(),
+        bold: false,
+        italic: false,
+        code: false,
+        link: false,
+        strike: false,
+        href: None,
+    }
+}
+
+/// `12` as `¹²`.
+fn superscript(n: usize) -> String {
+    n.to_string()
+        .bytes()
+        .map(|d| ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'][(d - b'0') as usize])
+        .collect()
 }
 
 /// The YAML between the `---` lines a document opens with, and the text after
@@ -534,31 +924,71 @@ pub fn fence_at(text: &str, offset: usize) -> Option<usize> {
         })
 }
 
-/// Whether an HTML tag is a `<br>`, `<br/>` or `<br clear="all">`.
-fn is_br(html: &str) -> bool {
-    let name = html.trim_start_matches('<');
-    let name = name.split(|c: char| c.is_whitespace() || c == '/' || c == '>');
-    name.into_iter()
-        .next()
-        .is_some_and(|n| n.eq_ignore_ascii_case("br"))
+enum Piece<'a> {
+    Text(&'a str),
+    /// The inside of a tag: `a href="x"`, `/a`.
+    Tag(&'a str),
 }
 
-/// The `src`, `alt` and pixel `width` of each `<img …>` tag in some HTML.
-fn html_images(html: &str) -> Vec<(String, String, Option<u32>)> {
-    let lower = html.to_ascii_lowercase();
+/// The tags in some HTML and the text between them, and where each is.
+/// Comments are left out.
+fn html_pieces(html: &str) -> Vec<(Piece<'_>, Range<usize>)> {
     let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(at) = lower[from..].find("<img") {
-        let start = from + at + 4;
-        let end = lower[start..].find('>').map_or(html.len(), |e| start + e);
-        let tag = &html[start..end];
-        if let Some(src) = html_attr(tag, "src") {
-            let width = html_attr(tag, "width").and_then(|w| w.trim_end_matches("px").parse().ok());
-            out.push((src, html_attr(tag, "alt").unwrap_or_default(), width));
+    let (mut text, mut from) = (0, 0);
+    while let Some(at) = html[from..].find('<').map(|i| from + i) {
+        let rest = &html[at + 1..];
+        let end = if let Some(comment) = rest.strip_prefix("!--") {
+            comment.find("-->").map_or(html.len(), |i| at + 4 + i + 3)
+        } else if rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!') {
+            // A `>` in quotes doesn't end the tag.
+            let mut quote = None;
+            let end = rest.char_indices().find(|(_, c)| {
+                match (quote, *c) {
+                    (Some(q), c) if c == q => quote = None,
+                    (None, '"' | '\'') => quote = Some(*c),
+                    (None, '>') => return true,
+                    _ => {}
+                }
+                false
+            });
+            end.map_or(html.len(), |(i, _)| at + 1 + i + 1)
+        } else {
+            from = at + 1;
+            continue;
+        };
+        if text < at {
+            out.push((Piece::Text(&html[text..at]), text..at));
         }
-        from = end;
+        if !rest.starts_with('!') {
+            let tag = html[at + 1..end].trim_end_matches('>');
+            out.push((Piece::Tag(tag), at..end));
+        }
+        (text, from) = (end, end);
+    }
+    if text < html.len() {
+        out.push((Piece::Text(&html[text..]), text..html.len()));
     }
     out
+}
+
+/// Whether a tag is an end tag, and its name in lower case.
+fn tag_name(tag: &str) -> (bool, String) {
+    let name = tag.strip_prefix('/');
+    let closing = name.is_some();
+    let name = name.unwrap_or(tag).trim_start();
+    let end = name.find(|c: char| !c.is_ascii_alphanumeric());
+    let name = &name[..end.unwrap_or(name.len())];
+    (closing, name.to_ascii_lowercase())
+}
+
+/// Whether a tag has an attribute, with a value or without one.
+fn has_attr(tag: &str, name: &str) -> bool {
+    html_attr(tag, name).is_some()
+        || tag
+            .trim_end_matches('/')
+            .split_ascii_whitespace()
+            .skip(1)
+            .any(|a| a.eq_ignore_ascii_case(name))
 }
 
 /// An attribute's value in the inside of an HTML tag (`src="x"`, `src='x'`
@@ -660,7 +1090,7 @@ mod tests {
     #[test]
     fn parses_heading_and_inline() {
         let blocks = parse("# Title\n\nHi **b** and `c` and ~~gone~~ [e](https://e.dev).\n");
-        assert!(matches!(blocks[0], Block::Heading(1, _)));
+        assert!(matches!(blocks[0], Block::Heading(1, ..)));
         if let Block::Paragraph(spans) = &blocks[1] {
             assert!(spans.iter().any(|s| s.bold && s.text == "b"));
             assert!(spans.iter().any(|s| s.code && s.text == "c"));
@@ -730,9 +1160,9 @@ mod tests {
     /// A block's text; a quote's, item by item.
     fn text(block: &Block) -> String {
         match block {
-            Block::Heading(_, spans) | Block::Paragraph(spans) | Block::ListItem { spans, .. } => {
-                spans.iter().map(|s| s.text.as_str()).collect()
-            }
+            Block::Heading(_, spans, _)
+            | Block::Paragraph(spans)
+            | Block::ListItem { spans, .. } => spans.iter().map(|s| s.text.as_str()).collect(),
             Block::Quote { blocks, .. } => {
                 format!(
                     "[{}]",
@@ -740,8 +1170,27 @@ mod tests {
                 )
             }
             Block::Image { src, .. } => format!("<{src}>"),
+            Block::Details {
+                open,
+                summary,
+                blocks,
+            } => {
+                let mark = if *open { "v" } else { ">" };
+                format!("{mark}{}({})", join(summary), texts(blocks))
+            }
+            Block::Footnote { number, blocks } => format!("{number}:{}", texts(blocks)),
+            Block::Rule => "--".into(),
+            Block::Code { code, .. } => format!("`{code}`"),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn join(spans: &[super::Span]) -> String {
+        spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    fn texts(blocks: &[Block]) -> String {
+        blocks.iter().map(text).collect::<Vec<_>>().join("|")
     }
 
     fn cell_text(cell: &Cell) -> String {
@@ -759,7 +1208,7 @@ mod tests {
             assert!(
                 matches!(&blocks[0], Block::Code { code, .. } if code.replace('\r', "") == "title: Hi\ntags: [a]")
             );
-            assert!(matches!(blocks[1], Block::Heading(1, _)));
+            assert!(matches!(blocks[1], Block::Heading(1, ..)));
         }
         // A rule at the top, one further down, and a fence that never closes.
         for text in [
@@ -862,7 +1311,11 @@ mod tests {
     #[test]
     fn blocks_know_their_lines() {
         let source = "---\nt: 1\n---\n\n# Æ\n\none\ntwo\n\n- a\n- b\n  - c\n\n<!-- hidden\n-->\n\n```php\n$a;\n```\n\n> q\n>\n> r\n\nx ![i](i.png)\ny\n\n| a |\n| - |\n| 1 |\n\n---\nend";
-        let lines: Vec<_> = parse_placed(source).into_iter().map(|(_, l)| l).collect();
+        let lines: Vec<_> = parse_placed(source)
+            .blocks
+            .into_iter()
+            .map(|(_, l)| l)
+            .collect();
         assert_eq!(
             lines,
             [
@@ -884,8 +1337,11 @@ mod tests {
         );
         // The same lines, whatever ends them.
         let crlf = parse_placed(&source.replace('\n', "\r\n"));
-        assert_eq!(crlf.into_iter().map(|(_, l)| l).collect::<Vec<_>>(), lines);
-        assert!(parse_placed("").is_empty());
+        assert_eq!(
+            crlf.blocks.into_iter().map(|(_, l)| l).collect::<Vec<_>>(),
+            lines
+        );
+        assert_eq!(parse_placed(""), Default::default());
     }
 
     #[test]
@@ -909,6 +1365,124 @@ mod tests {
             .collect();
         assert_eq!(found.len(), 5);
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn headings_are_named_as_on_github() {
+        let source = "# Getting started!\n\n## `e --wait` & Æøå_2\n\n> # Getting *started*\n\n🚀 Launch\n---\n\n<a name=\"Here\"></a>\n\ntext <span id='mid'>x</span>\n\n<h2\n  id=\"far\">F</h2>\n";
+        let placed = parse_placed(source);
+        let anchors: Vec<_> = placed
+            .anchors
+            .iter()
+            .map(|(a, l)| (a.as_str(), *l))
+            .collect();
+        assert_eq!(
+            anchors,
+            [
+                ("getting-started", 0),
+                ("e---wait--æøå_2", 2),
+                ("getting-started-1", 4),
+                ("-launch", 6),
+                ("Here", 9),
+                ("mid", 11),
+                ("far", 13),
+            ]
+        );
+        assert!(
+            matches!(&placed.blocks[0].0, Block::Heading(1, _, name) if name == "getting-started")
+        );
+        assert_eq!(placed.line_of("Getting-Started"), Some(0));
+        assert_eq!(placed.line_of("e---wait--%C3%A6%C3%B8%C3%A5_2"), Some(2));
+        assert_eq!(placed.line_of("Here"), Some(9));
+        assert_eq!(placed.line_of("gone"), None);
+        assert_eq!(super::unescape("100%-%C3%"), "100%-%C3%");
+    }
+
+    #[test]
+    fn footnotes_are_numbered_as_cited_and_gathered_at_the_end() {
+        let source =
+            "[^b]: B\n\n    more\n\none[^a] two[^B] one[^a] [^none]\n\n[^a]: - x\n[^unused]: U\n";
+        let placed = parse_placed(source);
+        let blocks: Vec<Block> = placed.blocks.iter().map(|b| b.0.clone()).collect();
+        assert_eq!(texts(&blocks), "one¹ two² one¹ [^none]|--|1:x|↩|2:B|more ↩");
+        let Block::Paragraph(spans) = &blocks[0] else {
+            panic!("{blocks:?}")
+        };
+        assert_eq!(spans[1].href, Some(super::footnote_href(1)));
+        assert_eq!(placed.blocks[2].1.start, 6);
+        // Only cited ones, and none without a text.
+        assert_eq!(texts(&parse("x\n\n[^a]: A\n")), "x");
+    }
+
+    #[test]
+    fn details_fold_what_is_in_them() {
+        let shown = |s: &str| texts(&parse(s));
+        assert_eq!(
+            shown("a\n\n<details>\n<summary>The <b>sum</b></summary>\n\n# H\n\n- [ ] x\n- y\n</details>\n\nb\n"),
+            "a|>The sum(H|x|y)|b"
+        );
+        assert!(matches!(
+            &parse("<details>\n<summary>The <b>sum</b></summary>\n</details>\n")[0],
+            Block::Details { summary, .. } if !summary[0].bold && summary[1].bold
+        ));
+        // Open, nested, all in HTML, and a summary in Markdown.
+        assert_eq!(
+            shown("<details open><summary>A</summary>\n\n<details>\n<summary>B</summary>\n\nb\n\n</details>\n\na\n\n</details>\n"),
+            "vA(>B(b)|a)"
+        );
+        assert_eq!(
+            shown("<details>\n<summary>A &amp; B</summary>\nplain\n  text<br>and <code>x &lt; y</code>\n<p>second</p>\n<img src=\"i.png\">\n</details>\n"),
+            ">A & B(plain text\nand x < y|second|<i.png>)"
+        );
+        assert_eq!(
+            shown("<details>\n<summary>\n\n## Big\n\n</summary>\n\nx\n\n</details>\n"),
+            ">Big(x)"
+        );
+        // Without a summary, never closed, or closed without being opened.
+        assert_eq!(shown("<details>\n\nx\n"), ">(x)");
+        assert_eq!(shown("> <details>\n>\n> x\n\ny\n"), "[>(x)]|y");
+        assert_eq!(shown("</details>\n\nx</summary>\n"), "x");
+        // Not in code or comments, and other HTML stays hidden.
+        assert_eq!(
+            shown("```\n<details>\n```\n\n<!-- <details>\n\n -->\n\nx\n"),
+            "`<details>`|x"
+        );
+        assert_eq!(shown("<div>\nhidden\n</div>\n\nx\n"), "x");
+    }
+
+    #[test]
+    fn details_in_lists_leave_the_list_as_it_was() {
+        let numbers = |s: &str| -> Vec<(usize, Option<u64>)> {
+            parse(s)
+                .iter()
+                .filter_map(|b| match b {
+                    Block::ListItem { depth, number, .. } => Some((*depth, *number)),
+                    _ => None,
+                })
+                .collect()
+        };
+        for inside in [
+            "<details><summary>S</summary>\n\n   - t\n\n   </details>",
+            "<details><summary>S</summary>\n\n   - t\n     </details>",
+            "<details><summary>S</summary>\n\n   never closed",
+        ] {
+            let source = format!("1. a\n\n   {inside}\n\n2. b\n   - c\n\nend\n");
+            assert_eq!(
+                numbers(&source),
+                [(1, Some(1)), (1, Some(2)), (2, None)],
+                "{source}"
+            );
+            let blocks = parse(&source);
+            assert!(matches!(blocks[1], Block::Details { .. }), "{blocks:?}");
+            assert!(
+                matches!(blocks.last(), Some(Block::Paragraph(_))),
+                "{blocks:?}"
+            );
+        }
+        assert_eq!(
+            numbers("4. <details>\n   x\n   </details>\n"),
+            [(1, Some(4))]
+        );
     }
 
     #[test]

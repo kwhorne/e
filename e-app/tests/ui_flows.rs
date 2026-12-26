@@ -892,6 +892,71 @@ fn a_markdown_table_is_lined_up_around_the_caret() {
     saved("undone", text);
 }
 
+/// Links in the Markdown preview go to headings, here and in another file —
+/// into a `<details>` too, which opens with a click.
+#[test]
+#[ignore = "opens a window; run with --ignored"]
+fn markdown_links_go_to_headings_and_details_open() {
+    let app = App::launch(json!({}));
+    let filler: String = (0..60).map(|n| format!("## Part {n}\n\n")).collect();
+    let text = format!(
+        "[far](#The-far-end)\n\n[other](OTHER.md#part-40)\n\n[deep](#deep)\n\n<details>\n<summary>More</summary>\n\n- [ ] inside\n\n{filler}### Deep\n\n</details>\n\n{filler}## The far end\n\n{filler}"
+    );
+    std::fs::write(app.file("LINKS.md"), &text).unwrap();
+    std::fs::write(app.file("OTHER.md"), &filler).unwrap();
+    let line_of = |what: &str| text.lines().position(|l| l == what).unwrap() as f64 + 1.0;
+    app.open("LINKS.md");
+    app.keys(&["shift+cmd+m"]);
+    let line = |s: &Value| s["preview"]["line"].as_f64().unwrap_or(0.0);
+    let inside = |s: &Value| {
+        let rect = &s["preview"]["tasks"][0]["rect"];
+        rect[3].as_f64() > rect[1].as_f64()
+    };
+    let s = app.wait_for("the preview", |s| {
+        s["preview"]["rect"][3].as_f64() > Some(0.0)
+    });
+    assert!(!inside(&s), "folded to begin with");
+    // The blocks at the top are a line of text each, 10 apart.
+    let click = |row: f64| {
+        let pane = &s["preview"]["rect"];
+        let (x, y) = (pane[0].as_f64().unwrap(), pane[1].as_f64().unwrap());
+        let y = y + 28.0 + 10.0 + row * 30.3;
+        let r = app.call(json!({"method": "click", "x": x + 28.0 + 8.0, "y": y}));
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    let to_the_top = || {
+        app.keys(&["cmd+down", "cmd+up"]);
+        app.wait_for("the top", |s| line(s) == 1.0);
+    };
+
+    click(3.0);
+    app.wait_for("what the details hold", inside);
+    click(3.0);
+    app.wait_for("them folded again", |s| !inside(s));
+
+    // The preview goes there, and the editor stays.
+    click(0.0);
+    let far = line_of("## The far end");
+    let s = app.wait_for("the far end", |s| (line(s) - far).abs() < 0.5);
+    assert_eq!(s["editor"]["top"], 1);
+    to_the_top();
+
+    // Into the details, which open for it.
+    click(2.0);
+    app.wait_for("the details open", |s| inside(s) && line(s) > 100.0);
+    let s = app.state();
+    assert!(line(&s) < line_of("</details>"), "{s:#}");
+    to_the_top();
+
+    click(1.0);
+    app.wait_for("the heading in the other file", |s| {
+        s["editor"]["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("OTHER.md"))
+            && s["editor"]["line"] == 81
+    });
+}
+
 /// The Markdown preview keeps to the editor's lines, and its task boxes tick
 /// the text: undone with ⌘Z, and without the preview losing its place.
 #[test]

@@ -45,7 +45,10 @@ tables with their columns aligned (`:--`, `:-:`, `--:`) and images in their
 cells, GitHub's callouts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`,
 `[!CAUTION]`), line breaks (`<br>` or two trailing spaces), horizontal rules,
 struck-through text, links (click to open — a URL in the browser, a relative
-`.md` in the editor) and local images, including an HTML
+`.md` in the editor, `#a-heading` in the preview and `other.md#a-heading` at
+that heading), footnotes (`[^1]`, gathered at the end as on GitHub, which leaves
+out the ones nothing refers to), `<details>` that open and close with a click,
+and local images, including an HTML
 `<img src="…" width="…">` such as a README's centred logo. YAML front matter is
 shown as a block at the top. Click a task's box to tick or clear it: the text
 changes with it, and `⌘Z` undoes it. Scroll the preview on its own and it stays

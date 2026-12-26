@@ -125,6 +125,13 @@ impl Follow {
         self.asked
     }
 
+    /// The reader followed a link to `y`: theirs, as if they had scrolled there.
+    pub fn go(&mut self, y: f64, max: f64) -> f64 {
+        self.asked = y.clamp(0.0, max.max(0.0));
+        self.own = Some(self.asked);
+        self.asked
+    }
+
     /// The preview moved to `y`: as told, by the reader, or because what it
     /// shows got shorter.
     pub fn scrolled(&mut self, y: f64, max: f64) {
@@ -260,6 +267,19 @@ mod tests {
         assert_eq!(f.place(100.0, 330.0, 900.0), 320.0);
         // The editor scrolls: back to following.
         assert_eq!(f.place(120.0, 360.0, 900.0), 360.0);
+    }
+
+    #[test]
+    fn a_link_followed_is_the_reader_s_own_place() {
+        let mut f = Follow::default();
+        f.place(100.0, 300.0, 900.0);
+        assert_eq!(f.go(5000.0, 900.0), 900.0);
+        f.scrolled(900.0, 900.0);
+        assert_eq!(f.go(700.0, 900.0), 700.0);
+        f.scrolled(700.0, 900.0);
+        f.rebuilt();
+        assert_eq!(f.place(100.0, 300.0, 900.0), 700.0);
+        assert_eq!(f.place(110.0, 310.0, 900.0), 310.0);
     }
 
     #[test]

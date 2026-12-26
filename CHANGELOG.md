@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Links to headings work in the Markdown preview.** `[text](#a-heading)` goes
+  there, by the names GitHub uses, and `other.md#a-heading` opens the file at
+  the heading.
+- **Footnotes in the Markdown preview.** `[^1]` is a small number that goes to
+  the note, which is at the end with a link back.
+- **`<details>` folds in the Markdown preview**, under its `<summary>`. A link to
+  something inside opens it.
+
 ## [0.39.0] - 2026-12-26
 
 ### Added

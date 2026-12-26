@@ -3,12 +3,14 @@
 //!
 //! Blocks come from `e_core::markdown`; this draws them with native views —
 //! selectable rich text, code blocks with Copy, tables, task boxes that tick
-//! the text they are drawn from, local images — and makes links clickable: a
-//! URL opens in the browser, a relative `.md` in the editor.
+//! the text they are drawn from, local images, `<details>` that fold — and makes
+//! links clickable: a URL opens in the browser, a relative `.md` in the editor,
+//! and `#a-heading` or a footnote is scrolled to.
 //! `markdown_body_selectable` renders Markdown anywhere else (agent replies,
 //! panels).
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -28,7 +30,8 @@ use floem::{AnyView, IntoView, View, ViewId};
 
 use e_core::language::Language;
 use e_core::markdown::{
-    self, heading_size, Block, Callout, Cell as TableCell, ColumnAlign, Span, Task,
+    self, footnote_back_href, footnote_href, heading_size, plain, Block, Callout,
+    Cell as TableCell, ColumnAlign, Span, Task,
 };
 
 use crate::markdown_scroll::{synced, Anchors, EditorView, Follow};
@@ -42,6 +45,90 @@ struct Ctx {
     on_link: Rc<dyn Fn(&str)>,
     /// The boxes that can be ticked; none in a text that isn't a file's.
     boxes: Option<Boxes>,
+    places: Places,
+}
+
+/// What can be linked to in a preview, and what is folded.
+#[derive(Clone, Default)]
+struct Places {
+    /// The views links go to, by name.
+    targets: Rc<RefCell<HashMap<String, Target>>>,
+    /// The `<details>` around what is being built.
+    within: Vec<RwSignal<bool>>,
+    /// How many `<details>` with the same summary there have been.
+    seen: Rc<RefCell<HashMap<String, usize>>>,
+    folds: Folds,
+}
+
+struct Target {
+    view: ViewId,
+    /// The `<details>` it is in.
+    within: Vec<RwSignal<bool>>,
+}
+
+/// The `<details>` the reader has opened or closed, by summary and its number
+/// among those with the same. Outlives the views, which are built anew when
+/// the text changes.
+type Folds = Rc<RefCell<HashMap<(String, usize), bool>>>;
+
+impl Places {
+    fn add(&self, name: String, view: ViewId) {
+        let mut targets = self.targets.borrow_mut();
+        targets.entry(name).or_insert_with(|| Target {
+            view,
+            within: self.within.clone(),
+        });
+    }
+
+    /// Where `name` is in `list`, once it is laid out.
+    fn y_of(&self, name: &str, list: ViewId) -> Option<f64> {
+        let mut id = self.targets.borrow().get(name)?.view;
+        if id.get_size()?.height <= 0.0 {
+            return None;
+        }
+        let mut y = 0.0;
+        while id != list {
+            y += id.get_layout()?.location.y as f64;
+            id = id.parent()?;
+        }
+        Some(y)
+    }
+}
+
+/// Where a link goes.
+enum Goal {
+    /// A heading or a footnote, by name.
+    View(String),
+    /// HTML with a name, by the line it is on.
+    Line(usize),
+}
+
+impl Places {
+    /// What `#name` is a link to, unfolding the `<details>` it is in.
+    fn find(&self, name: &str, placed: &markdown::Placed) -> Option<Goal> {
+        let targets = self.targets.borrow();
+        let exact = markdown::unescape(name);
+        let lower = exact.to_lowercase();
+        if let Some(name) = [exact, lower].into_iter().find(|n| targets.contains_key(n)) {
+            for shown in &targets[&name].within {
+                if !shown.get_untracked() {
+                    shown.set(true);
+                }
+            }
+            return Some(Goal::View(name));
+        }
+        // `#top` is the top of any page, unless something is named that.
+        let top = matches!(name, "" | "top").then_some(0);
+        placed.line_of(name).or(top).map(Goal::Line)
+    }
+}
+
+/// Where a buffer's preview is and what is folded in it.
+#[derive(Default)]
+struct Place {
+    buffer: u64,
+    follow: Rc<RefCell<Follow>>,
+    folds: Folds,
 }
 
 /// The task boxes of a preview, each with its view.
@@ -66,7 +153,12 @@ impl Shown {
     /// window the preview and its task boxes are.
     pub fn describe(&self) -> serde_json::Value {
         let rect = |id: ViewId| {
-            let r = id.layout_rect();
+            // Folded away, it has kept the place it had.
+            let r = if id.is_hidden_recursive() {
+                floem::kurbo::Rect::ZERO
+            } else {
+                id.layout_rect()
+            };
             [r.x0, r.y0, r.x1, r.y1]
         };
         serde_json::json!({
@@ -181,30 +273,28 @@ fn inline_aligned(
 ) -> floem::views::RichText {
     let for_layout = spans.clone();
     let on_link = ctx.on_link.clone();
-    rich_text(move || layout(&for_layout, size, bold, align))
-        .selectable()
-        .on_click_offset(move |off| {
-            if let Some(href) = href_at(&spans, off) {
-                on_link(&href);
-            }
-        })
+    let text = rich_text(move || layout(&for_layout, size, bold, align));
+    // A footnote links back to the first text with its number.
+    for href in spans.iter().filter_map(|s| s.href.as_deref()) {
+        if let Some(n) = href.strip_prefix("#^").and_then(|n| n.parse().ok()) {
+            ctx.places.add(anchor(&footnote_back_href(n)), text.id());
+        }
+    }
+    text.selectable().on_click_offset(move |off| {
+        if let Some(href) = href_at(&spans, off) {
+            on_link(&href);
+        }
+    })
 }
 
-fn plain(text: String) -> Span {
-    Span {
-        text,
-        bold: false,
-        italic: false,
-        code: false,
-        link: false,
-        strike: false,
-        href: None,
-    }
+/// The name in a link to a place in the document.
+fn anchor(href: &str) -> String {
+    href.trim_start_matches('#').to_string()
 }
 
 /// A task: its box, which ticks the text it is drawn from, and what to do.
 fn task_item(task: Task, spans: Vec<Span>, indent: f64, ctx: &Ctx) -> AnyView {
-    let glyph = [plain(if task.checked { "☑" } else { "☐" }.to_string())];
+    let glyph = [plain(if task.checked { "☑" } else { "☐" })];
     let tick = rich_text(move || layout(&glyph, 14.0, false, ColumnAlign::Left)).style(|s| {
         // The two glyphs aren't equally wide.
         s.width(22.0)
@@ -235,9 +325,19 @@ fn task_item(task: Task, spans: Vec<Span>, indent: f64, ctx: &Ctx) -> AnyView {
 
 fn block_view(block: Block, ctx: Ctx) -> AnyView {
     match block {
-        Block::Heading(level, spans) => inline(spans, heading_size(level), true, &ctx)
-            .style(|s| s.width_full().padding_top(8.0))
-            .into_any(),
+        Block::Heading(level, spans, name) => {
+            let heading = inline(spans, heading_size(level), true, &ctx);
+            ctx.places.add(name, heading.id());
+            heading
+                .style(|s| s.width_full().padding_top(8.0))
+                .into_any()
+        }
+        Block::Details {
+            open,
+            summary,
+            blocks,
+        } => details(open, summary, blocks, ctx),
+        Block::Footnote { number, blocks } => footnote(number, blocks, &ctx),
         Block::Paragraph(spans) => inline(spans, 14.0, false, &ctx)
             .style(|s| s.width_full())
             .into_any(),
@@ -256,7 +356,7 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
                 Some(n) => format!("{n}.  "),
                 None => "•  ".to_string(),
             };
-            spans.insert(0, plain(marker));
+            spans.insert(0, plain(&marker));
             inline(spans, 14.0, false, &ctx)
                 .style(move |s| s.width_full().padding_left(indent))
                 .into_any()
@@ -384,6 +484,82 @@ fn quote(callout: Option<Callout>, blocks: Vec<Block>, ctx: &Ctx) -> AnyView {
                 .border_color(callout.map_or_else(theme::border, callout_color))
         })
         .into_any()
+}
+
+/// What stands before a block, `width` wide, on the line of its text.
+fn marker(text: impl Fn() -> String + 'static, width: f64) -> impl IntoView {
+    rich_text(move || layout(&[plain(&text())], 14.0, false, ColumnAlign::Left))
+        .style(move |s| s.width(width).flex_shrink(0.0_f32))
+}
+
+/// A `<details>`: its summary, and what a click on that shows or hides.
+fn details(open: bool, summary: Vec<Span>, blocks: Vec<Block>, mut ctx: Ctx) -> AnyView {
+    let summary = if summary.is_empty() {
+        vec![plain("Details")] // as browsers have it
+    } else {
+        summary
+    };
+    let key = {
+        let text: String = summary.iter().map(|s| s.text.as_str()).collect();
+        let mut seen = ctx.places.seen.borrow_mut();
+        let n = seen.entry(text.clone()).or_default();
+        *n += 1;
+        (text, *n)
+    };
+    let folds = ctx.places.folds.clone();
+    let shown = RwSignal::new(folds.borrow().get(&key).copied().unwrap_or(open));
+    floem::reactive::create_effect(move |_| {
+        let now = shown.get();
+        let mut folds = folds.borrow_mut();
+        if now == open {
+            folds.remove(&key);
+        } else {
+            folds.insert(key.clone(), now);
+        }
+    });
+
+    let arrow = marker(move || if shown.get() { "▾" } else { "▸" }.into(), 18.0);
+    let title = inline(summary, 14.0, false, &ctx)
+        .style(|s| s.flex_basis(0.0).flex_grow(1.0_f32).min_width(0.0));
+    let row = stack((arrow, title))
+        .style(|s| {
+            s.width_full()
+                .items_start()
+                .border_radius(4.0)
+                .cursor(floem::style::CursorStyle::Pointer)
+                .hover(|s| s.background(theme::bg_hover()))
+        })
+        .on_click_stop(move |_| shown.update(|s| *s = !*s));
+
+    ctx.places.within.push(shown);
+    let body =
+        stack_from_iter(blocks.into_iter().map(|b| block_view(b, ctx.clone()))).style(move |s| {
+            let s = s.flex_col().width_full().gap(8.0).padding_left(18.0);
+            if shown.get() {
+                s
+            } else {
+                s.hide()
+            }
+        });
+    stack((row, body))
+        .style(|s| s.flex_col().width_full().gap(8.0))
+        .into_any()
+}
+
+/// A footnote: its number, and its text beside it.
+fn footnote(number: usize, blocks: Vec<Block>, ctx: &Ctx) -> AnyView {
+    let mark = marker(move || format!("{number}."), 22.0);
+    let blocks = blocks.into_iter().map(|b| block_view(b, ctx.clone()));
+    let text = stack_from_iter(blocks).style(|s| {
+        s.flex_col()
+            .flex_basis(0.0)
+            .flex_grow(1.0_f32)
+            .min_width(0.0)
+            .gap(8.0)
+    });
+    let note = stack((mark, text)).style(|s| s.width_full().items_start());
+    ctx.places.add(anchor(&footnote_href(number)), note.id());
+    note.into_any()
 }
 
 /// What a table cell holds, on its column's side.
@@ -549,6 +725,7 @@ pub fn markdown_body_selectable(text: &str) -> impl IntoView {
         base: None,
         on_link: Rc::new(open_external_link),
         boxes: None,
+        places: Places::default(),
     };
     dyn_stack(
         move || blocks.clone().into_iter().enumerate().collect::<Vec<_>>(),
@@ -600,7 +777,7 @@ fn editor_view(ed: &floem::views::editor::Editor) -> EditorView {
 
 impl AppState {
     /// A link clicked in the preview: a URL opens outside, a relative file (a
-    /// sibling `.md`, say) opens in the editor.
+    /// sibling `.md`, say) opens in the editor, at the heading named after a `#`.
     pub fn follow_markdown_link(&self, href: &str, base: Option<&Path>) {
         if href.starts_with("http://")
             || href.starts_with("https://")
@@ -609,25 +786,46 @@ impl AppState {
             open_external_link(href);
             return;
         }
-        let target = href.split('#').next().unwrap_or("");
+        let (target, heading) = href.split_once('#').unwrap_or((href, ""));
         if target.is_empty() {
-            return; // an in-page anchor
+            return; // in the document itself, which the preview sees to
         }
-        let path = if Path::new(target).is_absolute() {
-            PathBuf::from(target)
-        } else {
-            match base {
-                Some(b) => b.join(target),
-                None => return,
-            }
+        let resolve = |target: &str| match base {
+            Some(b) => Some(b.join(target)), // `target` itself if absolute
+            None => Path::new(target).is_absolute().then(|| target.into()),
         };
+        let Some(mut path) = resolve(target) else {
+            return;
+        };
+        if !path.exists() {
+            // `my%20notes.md`
+            path = resolve(&markdown::unescape(target)).unwrap_or(path);
+        }
         if path.is_file() {
-            self.open_path(path);
+            let line = (!heading.is_empty()).then(|| self.markdown_heading(&path, heading));
+            match line.flatten() {
+                Some(line) => self.jump_to_line(&path, line + 1, 1),
+                None => self.open_path(path),
+            }
         } else if path.is_dir() {
             self.open_project(path);
         } else {
             Self::notify(&format!("{} doesn't exist", path.display()));
         }
+    }
+
+    /// The line `#name` is a link to in the Markdown file at `path`, as it is
+    /// in its tab if it has one.
+    fn markdown_heading(&self, path: &Path, name: &str) -> Option<usize> {
+        use floem::views::editor::text::Document;
+        if Language::from_path(path) != Language::Markdown {
+            return None;
+        }
+        let text = match self.buffer_for(path) {
+            Some(buf) => buf.doc.text().to_string(),
+            None => std::fs::read_to_string(path).ok()?,
+        };
+        markdown::parse_placed(&text).line_of(name)
     }
 }
 
@@ -666,7 +864,7 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
     });
 
     // Where the preview is, for the buffer it was last built for.
-    let place: Rc<RefCell<(u64, Rc<RefCell<Follow>>)>> = Rc::default();
+    let place: Rc<RefCell<Place>> = Rc::default();
 
     dyn_container(
         move || {
@@ -708,28 +906,53 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
                 },
                 drawn: drawn.clone(),
             };
-            let ctx = Ctx {
-                base,
-                on_link: Rc::new(move |href| {
-                    state.follow_markdown_link(href, link_base.as_deref())
-                }),
-                boxes: Some(boxes),
-            };
-            let (blocks, sources): (Vec<Block>, Vec<Range<usize>>) =
-                markdown::parse_placed(&text).into_iter().unzip();
-            let lines = text.split('\n').count();
-
             let follow = {
                 let mut place = place.borrow_mut();
-                if place.0 != buf.id {
-                    *place = (buf.id, Rc::default());
+                if place.buffer != buf.id {
+                    *place = Place {
+                        buffer: buf.id,
+                        ..Default::default()
+                    };
                 }
-                place.1.borrow_mut().rebuilt();
-                place.1.clone()
+                place.follow.borrow_mut().rebuilt();
+                place.follow.clone()
             };
-            let anchors: Rc<RefCell<Anchors>> = Rc::default();
-            // Bumped when the blocks have been laid out.
+            let places = Places {
+                folds: place.borrow().folds.clone(),
+                ..Default::default()
+            };
+            let placed = Rc::new(markdown::parse_placed(&text));
+            // Bumped when the blocks have been laid out, and when a link is
+            // followed; `goal` is where to, until it has been laid out.
             let laid_out = RwSignal::new(0u64);
+            let goal: Rc<RefCell<Option<Goal>>> = Rc::default();
+            let ctx = Ctx {
+                base,
+                on_link: {
+                    let (places, placed, goal) = (places.clone(), placed.clone(), goal.clone());
+                    Rc::new(move |href| match href.strip_prefix('#') {
+                        Some(name) => match places.find(name, &placed) {
+                            Some(found) => {
+                                goal.replace(Some(found));
+                                laid_out.update(|n| *n += 1);
+                                // The keyboard stays the editor's, as for a box.
+                                state.editor.focus_pulse.update(|n| *n += 1);
+                            }
+                            None => {
+                                let name = markdown::unescape(name);
+                                AppState::notify(&format!("There is no heading #{name} here"));
+                            }
+                        },
+                        None => state.follow_markdown_link(href, link_base.as_deref()),
+                    })
+                },
+                boxes: Some(boxes),
+                places: places.clone(),
+            };
+            let (blocks, sources): (Vec<Block>, Vec<Range<usize>>) =
+                placed.blocks.iter().cloned().unzip();
+            let lines = text.split('\n').count();
+            let anchors: Rc<RefCell<Anchors>> = Rc::default();
 
             let list = dyn_stack(
                 move || blocks.clone().into_iter().enumerate().collect::<Vec<_>>(),
@@ -779,8 +1002,19 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
                     if laid_out.get() == 0 {
                         return None;
                     }
+                    let mut follow = follow.borrow_mut();
                     let y = synced(&anchors.borrow(), ed, max());
-                    Some(Point::new(0.0, follow.borrow_mut().place(ed.y, y, max())))
+                    let mut to = follow.place(ed.y, y, max());
+                    let there = match &*goal.borrow() {
+                        Some(Goal::View(name)) => places.y_of(name, list_id),
+                        Some(Goal::Line(line)) => Some(anchors.borrow().y_of(*line as f64)),
+                        None => None,
+                    };
+                    if let Some(y) = there {
+                        goal.take();
+                        to = follow.go(y, max());
+                    }
+                    Some(Point::new(0.0, to))
                 })
                 .into_any()
         },

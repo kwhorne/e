@@ -3,6 +3,8 @@
 //! feel like one. The rules are pure functions on lines and selections, tested
 //! below; `AppState` applies them to the active buffer.
 
+use std::ops::Range;
+
 use floem::reactive::{SignalGet, SignalUpdate};
 use floem::views::editor::core::cursor::{Cursor, CursorMode};
 use floem::views::editor::core::editor::EditType;
@@ -91,19 +93,65 @@ pub fn continue_list(line: &str) -> Option<Continuation> {
     }
 }
 
-/// Wrap `selected` in `marker` … `marker`, or unwrap it when it already is.
-/// Returns the replacement and where the caret/selection should land inside it
-/// (`start..end`, relative to the replacement).
-pub fn toggle_wrap(selected: &str, marker: &str) -> (String, usize, usize) {
-    if selected.len() >= 2 * marker.len()
-        && selected.starts_with(marker)
-        && selected.ends_with(marker)
-    {
-        let inner = &selected[marker.len()..selected.len() - marker.len()];
-        return (inner.to_string(), 0, inner.len());
+/// Whether Enter at `offset`, the end of a line `continue_list` would carry
+/// on, is a plain newline after all: `- x` in a fenced code block is code. A
+/// `> ` still continues where the fence itself is quoted.
+fn is_code_line(text: &str, offset: usize) -> bool {
+    let line_at = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let quoted = |start: usize| {
+        text[start..]
+            .trim_start_matches([' ', '\t'])
+            .starts_with('>')
+    };
+    e_core::markdown::fence_at(text, offset)
+        .is_some_and(|fence| !(quoted(line_at(fence)) && quoted(line_at(offset))))
+}
+
+/// A change to the text: what replaces which bytes, and the caret or selection
+/// after it, relative to the replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replacement {
+    pub range: Range<usize>,
+    pub text: String,
+    pub select: Range<usize>,
+}
+
+/// Wrap the bytes `sel` of `text` in `marker` … `marker`, or unwrap them when
+/// they already are — with the markers inside the selection or, as after
+/// wrapping, just outside it.
+pub fn toggle_wrap(text: &str, sel: Range<usize>, marker: &str) -> Replacement {
+    let m = marker.len();
+    // `**` is bold and not two italics; `***` is both.
+    let is_marked = |run: usize| if m == 1 { run % 2 == 1 } else { run >= m };
+    let mark = marker.as_bytes()[0];
+    let leading = |s: &str| s.bytes().take_while(|b| *b == mark).count();
+    let trailing = |s: &str| s.bytes().rev().take_while(|b| *b == mark).count();
+
+    let selected = &text[sel.clone()];
+    let inside = leading(selected)
+        .min(trailing(selected))
+        .min(selected.len() / 2);
+    if is_marked(inside) {
+        let inner = &selected[m..selected.len() - m];
+        return Replacement {
+            range: sel.clone(),
+            text: inner.to_string(),
+            select: 0..inner.len(),
+        };
     }
-    let out = format!("{marker}{selected}{marker}");
-    (out, marker.len(), marker.len() + selected.len())
+    let outside = trailing(&text[..sel.start]).min(leading(&text[sel.end..]));
+    if is_marked(outside) {
+        return Replacement {
+            range: sel.start - m..sel.end + m,
+            text: selected.to_string(),
+            select: 0..selected.len(),
+        };
+    }
+    Replacement {
+        range: sel.clone(),
+        text: format!("{marker}{selected}{marker}"),
+        select: m..m + selected.len(),
+    }
 }
 
 /// `- [ ] x` ↔ `- [x] x`; a plain bullet gets a box; a plain line becomes a task.
@@ -189,7 +237,12 @@ impl AppState {
             return false;
         }
         let line = &text[line_start..line_end];
-        match continue_list(line) {
+        let continuation = continue_list(line);
+        // Asked second: it reads the document, and most lines aren't lists.
+        if continuation.is_some() && is_code_line(&text, off) {
+            return false;
+        }
+        match continuation {
             Some(Continuation::Next(prefix)) => {
                 let insert = format!("\n{prefix}");
                 let mut it = std::iter::once((Selection::caret(off), insert.as_str()));
@@ -221,9 +274,9 @@ impl AppState {
         }
     }
 
-    /// Replace the selection (or insert at the caret) and place the caret or
-    /// selection at `start..end` inside the replacement.
-    fn markdown_replace_selection(&self, f: impl FnOnce(&str) -> (String, usize, usize)) {
+    /// Make the change `f` works out from the text and the selection in it (an
+    /// empty one at the caret), and place the caret or selection it asks for.
+    fn markdown_replace(&self, f: impl FnOnce(&str, Range<usize>) -> Replacement) {
         let Some(buf) = self.markdown_buffer() else {
             return;
         };
@@ -240,32 +293,43 @@ impl AppState {
         }
         let (s, e) = (regions[0].min(), regions[0].max());
         let text = buf.doc.text().to_string();
-        let (replacement, start, end) = f(&text[s..e]);
-        let mut it = std::iter::once((Selection::region(s, e), replacement.as_str()));
+        let new = f(&text, s..e);
+        let at = new.range.start;
+        let mut it = std::iter::once((Selection::region(at, new.range.end), new.text.as_str()));
         buf.doc.edit(&mut it, EditType::InsertChars);
-        let mode = if start == end {
-            CursorMode::Insert(Selection::caret(s + start))
+        let mode = if new.select.is_empty() {
+            CursorMode::Insert(Selection::caret(at + new.select.start))
         } else {
-            CursorMode::Insert(Selection::region(s + start, s + end))
+            CursorMode::Insert(Selection::region(
+                at + new.select.start,
+                at + new.select.end,
+            ))
         };
         editor.cursor.set(Cursor::new(mode, None, None));
     }
 
     pub fn markdown_bold(&self) {
-        self.markdown_replace_selection(|sel| toggle_wrap(sel, "**"));
+        self.markdown_replace(|text, sel| toggle_wrap(text, sel, "**"));
     }
 
     pub fn markdown_italic(&self) {
-        self.markdown_replace_selection(|sel| toggle_wrap(sel, "_"));
+        self.markdown_replace(|text, sel| toggle_wrap(text, sel, "_"));
     }
 
     pub fn markdown_code(&self) {
-        self.markdown_replace_selection(|sel| toggle_wrap(sel, "`"));
+        self.markdown_replace(|text, sel| toggle_wrap(text, sel, "`"));
     }
 
     pub fn markdown_link(&self) {
         let clipboard = floem::Clipboard::get_contents().ok();
-        self.markdown_replace_selection(move |sel| make_link(sel, clipboard.as_deref()));
+        self.markdown_replace(move |text, sel| {
+            let (link, start, end) = make_link(&text[sel.clone()], clipboard.as_deref());
+            Replacement {
+                range: sel,
+                text: link,
+                select: start..end,
+            }
+        });
     }
 
     /// Toggle the task box on the caret's line.
@@ -349,11 +413,63 @@ mod tests {
     }
 
     #[test]
+    fn enter_in_a_code_block_is_a_plain_newline() {
+        let code = |text: &str| is_code_line(text, text.len());
+        assert!(code("```yaml\n- x"));
+        assert!(code("- item\n\n  ~~~\n  - x"));
+        assert!(code("```sh\n> x"));
+        assert!(code("- ```php"));
+        assert!(!code("- x"));
+        assert!(!code("```\n- x\n```\n\n- y"));
+        // The fence is in the quote, and so is its next line.
+        assert!(!code("> ```\n> - x"));
+        // The block after the caret's line doesn't count.
+        assert!(!is_code_line("- x\n\n```\ncode\n```\n", 3));
+    }
+
+    /// Toggle `marker` on the part of `marked` between the two `|` (or at the
+    /// one), and show the result the same way.
+    fn toggled(marked: &str, marker: &str) -> String {
+        let start = marked.find('|').unwrap();
+        let mut text = marked.replacen('|', "", 1);
+        let end = text.find('|').unwrap_or(start);
+        text = text.replace('|', "");
+        let new = toggle_wrap(&text, start..end, marker);
+        let at = new.range.start;
+        text.replace_range(new.range, &new.text);
+        if !new.select.is_empty() {
+            text.insert(at + new.select.end, '|');
+        }
+        text.insert(at + new.select.start, '|');
+        text
+    }
+
+    #[test]
     fn wrapping_toggles() {
-        assert_eq!(toggle_wrap("word", "**"), ("**word**".into(), 2, 6));
-        assert_eq!(toggle_wrap("**word**", "**"), ("word".into(), 0, 4));
-        assert_eq!(toggle_wrap("", "_"), ("__".into(), 1, 1));
-        assert_eq!(toggle_wrap("`", "`"), ("```".into(), 1, 2));
+        for marker in ["**", "_", "`"] {
+            let wrapped = format!("en {marker}|blå|{marker} bil");
+            assert_eq!(toggled("en |blå| bil", marker), wrapped);
+            assert_eq!(toggled(&wrapped, marker), "en |blå| bil");
+            // With nothing selected: between the markers, and back.
+            let empty = format!("a {marker}|{marker} b");
+            assert_eq!(toggled("a | b", marker), empty);
+            assert_eq!(toggled(&empty, marker), "a | b");
+        }
+        // The markers are part of the selection.
+        assert_eq!(toggled("|**word**|", "**"), "|word|");
+        assert_eq!(toggled("|_word_|", "_"), "|word|");
+        assert_eq!(toggled("|`|", "`"), "`|`|`");
+    }
+
+    #[test]
+    fn bold_is_not_italic_twice() {
+        assert_eq!(toggled("__|word|__", "_"), "___|word|___");
+        assert_eq!(toggled("___|word|___", "_"), "__|word|__");
+        assert_eq!(toggled("|__word__|", "_"), "_|__word__|_");
+        assert_eq!(toggled("*|word|*", "**"), "***|word|***");
+        assert_eq!(toggled("***|word|***", "**"), "*|word|*");
+        // Two words that are bold on their own.
+        assert_eq!(toggled("**a|b**", "**"), "**a**|**b**");
     }
 
     #[test]

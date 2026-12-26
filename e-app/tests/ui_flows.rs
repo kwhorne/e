@@ -811,6 +811,47 @@ fn saving_writes_the_file() {
     assert!(text.contains("return 1; // saved"), "{text}");
 }
 
+/// `⌘B` twice leaves a word as it was, and Enter continues a list but not a
+/// line of code that looks like one.
+#[test]
+#[ignore = "opens a window; run with --ignored"]
+fn writing_markdown_toggles_bold_and_leaves_code_alone() {
+    let app = App::launch(json!({}));
+    let notes = app.file("NOTES.md");
+    std::fs::write(&notes, "word\n\n- a\n\n```yaml\n- b\n```\n").unwrap();
+    app.open("NOTES.md");
+    let saved = |what: &str, expected: &str| {
+        app.keys(&["cmd+s"]);
+        let start = Instant::now();
+        loop {
+            let text = std::fs::read_to_string(&notes).unwrap();
+            if text == expected {
+                return;
+            }
+            assert!(start.elapsed() < PATIENCE, "{what}: {text:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    app.caret_to(1);
+    app.keys(&["shift+cmd+right", "cmd+b"]);
+    saved("bold", "**word**\n\n- a\n\n```yaml\n- b\n```\n");
+    app.keys(&["cmd+b"]);
+    saved("not bold", "word\n\n- a\n\n```yaml\n- b\n```\n");
+
+    app.caret_to(6);
+    app.keys(&["cmd+right", "enter"]);
+    app.type_text("c");
+    saved("a line of code", "word\n\n- a\n\n```yaml\n- b\nc\n```\n");
+    app.caret_to(3);
+    app.keys(&["cmd+right", "enter"]);
+    app.type_text("d");
+    saved(
+        "the next item",
+        "word\n\n- a\n- d\n\n```yaml\n- b\nc\n```\n",
+    );
+}
+
 #[test]
 #[ignore = "opens a window; run with --ignored"]
 fn a_message_shows_in_the_window_counts_repeats_and_goes() {

@@ -3,9 +3,12 @@
 //!
 //! Tables, task lists and strikethrough are on (GitHub's dialect, which is what
 //! READMEs are written in); ordered lists carry their numbers, links their
-//! targets, and images their source, so the renderer can draw all of it.
+//! targets, and images their source, so the renderer can draw all of it. Quotes
+//! and table cells hold blocks of their own: a list or an image inside one
+//! stays inside it.
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser};
+use pulldown_cmark::{Tag, TagEnd};
 
 use crate::language::Language;
 
@@ -22,12 +25,72 @@ pub struct Span {
     pub href: Option<String>,
 }
 
+/// What a GitHub callout (`> [!NOTE]`) is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Callout {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl Callout {
+    pub fn title(self) -> &'static str {
+        match self {
+            Callout::Note => "Note",
+            Callout::Tip => "Tip",
+            Callout::Important => "Important",
+            Callout::Warning => "Warning",
+            Callout::Caution => "Caution",
+        }
+    }
+}
+
+impl From<BlockQuoteKind> for Callout {
+    fn from(kind: BlockQuoteKind) -> Self {
+        match kind {
+            BlockQuoteKind::Note => Callout::Note,
+            BlockQuoteKind::Tip => Callout::Tip,
+            BlockQuoteKind::Important => Callout::Important,
+            BlockQuoteKind::Warning => Callout::Warning,
+            BlockQuoteKind::Caution => Callout::Caution,
+        }
+    }
+}
+
+/// How a table column is aligned (`:--`, `:-:`, `--:`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColumnAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl From<Alignment> for ColumnAlign {
+    fn from(a: Alignment) -> Self {
+        match a {
+            Alignment::None | Alignment::Left => ColumnAlign::Left,
+            Alignment::Center => ColumnAlign::Center,
+            Alignment::Right => ColumnAlign::Right,
+        }
+    }
+}
+
+/// A table cell: paragraphs and images, or nothing.
+pub type Cell = Vec<Block>;
+
 /// A renderable block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
     Heading(u8, Vec<Span>),
     Paragraph(Vec<Span>),
-    Quote(Vec<Span>),
+    /// A quote, or a callout when it opens with `[!NOTE]` or one of its kin.
+    Quote {
+        callout: Option<Callout>,
+        blocks: Vec<Block>,
+    },
     ListItem {
         depth: usize,
         /// The item's number in an ordered list.
@@ -43,8 +106,10 @@ pub enum Block {
     },
     Rule,
     Table {
-        header: Vec<Vec<Span>>,
-        rows: Vec<Vec<Vec<Span>>>,
+        /// One per column.
+        align: Vec<ColumnAlign>,
+        header: Vec<Cell>,
+        rows: Vec<Vec<Cell>>,
     },
     Image {
         src: String,
@@ -54,30 +119,39 @@ pub enum Block {
     },
 }
 
+/// The blocks of one container — the document, a quote or a table cell — and
+/// the lists open in it.
+#[derive(Default)]
+struct Flow {
+    blocks: Vec<Block>,
+    /// One entry per open list: the next number for an ordered list.
+    lists: Vec<Option<u64>>,
+    /// How many list items are open (an item can hold a nested list).
+    items_open: usize,
+    item_number: Option<u64>,
+    task: Option<bool>,
+    /// Whether the open item has yet to show its marker.
+    unmarked: bool,
+}
+
 #[derive(Default)]
 struct Builder {
-    blocks: Vec<Block>,
+    /// The innermost open container, and those around it.
+    flow: Flow,
+    outer: Vec<Flow>,
     spans: Vec<Span>,
     bold: bool,
     italic: bool,
     strike: bool,
     href: Option<String>,
-    quote: bool,
-    /// One entry per open list: the next number for an ordered list.
-    lists: Vec<Option<u64>>,
     code_block: Option<(Language, String)>,
     heading: Option<u8>,
-    /// How many list items are open (an item can hold a nested list).
-    items_open: usize,
-    item_number: Option<u64>,
-    task: Option<bool>,
     /// Alt text collected while inside an image.
     image: Option<(String, String)>,
-    in_table: bool,
-    in_head: bool,
-    header: Vec<Vec<Span>>,
-    rows: Vec<Vec<Vec<Span>>>,
-    row: Vec<Vec<Span>>,
+    align: Vec<ColumnAlign>,
+    header: Vec<Cell>,
+    rows: Vec<Vec<Cell>>,
+    row: Vec<Cell>,
 }
 
 impl Builder {
@@ -90,6 +164,11 @@ impl Builder {
             alt.push_str(text);
             return;
         }
+        // The space around a `<br>` in the source doesn't indent the new line.
+        let text = match self.spans.last() {
+            Some(last) if last.text == "\n" && !code => text.trim_start(),
+            _ => text,
+        };
         if text.is_empty() {
             return;
         }
@@ -104,8 +183,47 @@ impl Builder {
         });
     }
 
+    /// A line break the author asked for: two trailing spaces, `\` or `<br>`.
+    fn push_break(&mut self) {
+        if self.code_block.is_some() || self.image.is_some() {
+            self.push_text(" ", false);
+            return;
+        }
+        // Unstyled, so that strikethrough doesn't strike the break itself.
+        self.spans.push(Span {
+            text: "\n".to_string(),
+            bold: false,
+            italic: false,
+            code: false,
+            link: false,
+            strike: false,
+            href: None,
+        });
+    }
+
+    /// The pending inline text, without blank ends (a break before an image,
+    /// say, has nothing left to break).
     fn take_spans(&mut self) -> Vec<Span> {
-        std::mem::take(&mut self.spans)
+        let mut spans = std::mem::take(&mut self.spans);
+        let blank = |s: &Span| !s.code && s.text.trim().is_empty();
+        let end = spans.iter().rposition(|s| !blank(s)).map_or(0, |i| i + 1);
+        spans.truncate(end);
+        let start = spans.iter().position(|s| !blank(s)).unwrap_or(0);
+        spans.drain(..start);
+        spans
+    }
+
+    /// Open a quote or a table cell: what follows goes in blocks of its own.
+    fn enter(&mut self) {
+        self.flush_paragraph();
+        self.outer.push(std::mem::take(&mut self.flow));
+    }
+
+    /// Close it again, and hand over its blocks.
+    fn leave(&mut self) -> Vec<Block> {
+        self.flush_paragraph();
+        let outer = self.outer.pop().unwrap_or_default();
+        std::mem::replace(&mut self.flow, outer).blocks
     }
 
     /// Flush pending inline text as the block it belongs to.
@@ -122,49 +240,56 @@ impl Builder {
                 .chars()
                 .all(|c| c.is_ascii_punctuation() || c.is_whitespace())
         });
-        if only_punctuation && matches!(self.blocks.last(), Some(Block::Image { .. })) {
+        if only_punctuation && matches!(self.flow.blocks.last(), Some(Block::Image { .. })) {
             let before = self
+                .flow
                 .blocks
                 .len()
                 .checked_sub(2)
-                .and_then(|i| self.blocks.get_mut(i));
-            if let Some(
-                Block::Paragraph(prev) | Block::Quote(prev) | Block::ListItem { spans: prev, .. },
-            ) = before
-            {
+                .and_then(|i| self.flow.blocks.get_mut(i));
+            if let Some(Block::Paragraph(prev) | Block::ListItem { spans: prev, .. }) = before {
                 if let Some(last) = prev.last_mut() {
                     last.text.truncate(last.text.trim_end().len());
                 }
                 prev.extend(spans);
                 return;
             }
-            if spans.iter().all(|s| s.text.trim().is_empty()) {
-                return;
-            }
         }
-        if self.items_open > 0 {
-            let depth = self.lists.len().max(1);
-            self.blocks.push(Block::ListItem {
+        if self.flow.items_open > 0 {
+            let depth = self.flow.lists.len().max(1);
+            self.flow.blocks.push(Block::ListItem {
                 depth,
-                number: self.item_number,
-                task: self.task,
+                number: self.flow.item_number,
+                task: self.flow.task,
                 spans,
             });
+            self.flow.unmarked = false;
             // A second paragraph in the same item continues it unnumbered.
-            self.item_number = None;
-            self.task = None;
-        } else if self.quote {
-            self.blocks.push(Block::Quote(spans));
+            self.flow.item_number = None;
+            self.flow.task = None;
         } else {
-            self.blocks.push(Block::Paragraph(spans));
+            self.flow.blocks.push(Block::Paragraph(spans));
         }
     }
 }
 
 pub fn parse(text: &str) -> Vec<Block> {
     let mut b = Builder::default();
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_GFM; // callouts
+
+    let text = match front_matter(text) {
+        Some((yaml, rest)) => {
+            b.flow.blocks.push(Block::Code {
+                language: Language::PlainText,
+                code: yaml.trim_end().to_string(),
+            });
+            rest
+        }
+        None => text,
+    };
 
     for event in Parser::new_ext(text, options) {
         match event {
@@ -172,27 +297,46 @@ pub fn parse(text: &str) -> Vec<Block> {
             Event::End(TagEnd::Heading(_)) => {
                 let spans = b.take_spans();
                 let level = b.heading.take().unwrap_or(1);
-                b.blocks.push(Block::Heading(level, spans));
+                b.flow.blocks.push(Block::Heading(level, spans));
             }
             Event::Start(Tag::Paragraph) => {}
             Event::End(TagEnd::Paragraph) => b.flush_paragraph(),
-            Event::Start(Tag::BlockQuote(_)) => b.quote = true,
-            Event::End(TagEnd::BlockQuote(_)) => b.quote = false,
+            Event::Start(Tag::BlockQuote(_)) => {
+                b.flush_paragraph();
+                // `1. > quote`: the item has no text to carry its number.
+                if b.flow.items_open > 0 && std::mem::take(&mut b.flow.unmarked) {
+                    b.flow.blocks.push(Block::ListItem {
+                        depth: b.flow.lists.len().max(1),
+                        number: b.flow.item_number.take(),
+                        task: b.flow.task.take(),
+                        spans: Vec::new(),
+                    });
+                }
+                b.enter();
+            }
+            Event::End(TagEnd::BlockQuote(kind)) => {
+                let blocks = b.leave();
+                b.flow.blocks.push(Block::Quote {
+                    callout: kind.map(Callout::from),
+                    blocks,
+                });
+            }
             Event::Start(Tag::List(start)) => {
                 // A nested list starts inside an item: the item's own text is
                 // complete, and must not run into the nested item's.
-                if b.items_open > 0 {
+                if b.flow.items_open > 0 {
                     b.flush_paragraph();
                 }
-                b.lists.push(start);
+                b.flow.lists.push(start);
             }
             Event::End(TagEnd::List(_)) => {
-                b.lists.pop();
+                b.flow.lists.pop();
             }
             Event::Start(Tag::Item) => {
-                b.items_open += 1;
-                b.task = None;
-                b.item_number = match b.lists.last_mut() {
+                b.flow.items_open += 1;
+                b.flow.unmarked = true;
+                b.flow.task = None;
+                b.flow.item_number = match b.flow.lists.last_mut() {
                     Some(Some(n)) => {
                         let cur = *n;
                         *n += 1;
@@ -201,11 +345,11 @@ pub fn parse(text: &str) -> Vec<Block> {
                     _ => None,
                 };
             }
-            Event::TaskListMarker(checked) => b.task = Some(checked),
+            Event::TaskListMarker(checked) => b.flow.task = Some(checked),
             Event::End(TagEnd::Item) => {
                 // Items without an inner paragraph (tight lists) flush here.
                 b.flush_paragraph();
-                b.items_open = b.items_open.saturating_sub(1);
+                b.flow.items_open = b.flow.items_open.saturating_sub(1);
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 b.flush_paragraph();
@@ -217,7 +361,7 @@ pub fn parse(text: &str) -> Vec<Block> {
             }
             Event::End(TagEnd::CodeBlock) => {
                 if let Some((language, code)) = b.code_block.take() {
-                    b.blocks.push(Block::Code {
+                    b.flow.blocks.push(Block::Code {
                         language,
                         code: code.trim_end().to_string(),
                     });
@@ -225,10 +369,11 @@ pub fn parse(text: &str) -> Vec<Block> {
             }
             // READMEs centre their logo with raw HTML: show its `<img>`s.
             // Other HTML has no native rendering and stays hidden.
+            Event::InlineHtml(html) if is_br(&html) => b.push_break(),
             Event::Html(html) | Event::InlineHtml(html) => {
                 for (src, alt, width) in html_images(&html) {
                     b.flush_paragraph();
-                    b.blocks.push(Block::Image { src, alt, width });
+                    b.flow.blocks.push(Block::Image { src, alt, width });
                 }
             }
             Event::Start(Tag::Emphasis) => b.italic = true,
@@ -247,31 +392,29 @@ pub fn parse(text: &str) -> Vec<Block> {
                     // An image stands on its own line; text around it becomes
                     // its own paragraph.
                     b.flush_paragraph();
-                    b.blocks.push(Block::Image {
+                    b.flow.blocks.push(Block::Image {
                         src,
                         alt,
                         width: None,
                     });
                 }
             }
-            Event::Start(Tag::Table(_)) => {
-                b.in_table = true;
+            Event::Start(Tag::Table(align)) => {
+                b.align = align.into_iter().map(ColumnAlign::from).collect();
                 b.header.clear();
                 b.rows.clear();
             }
             Event::End(TagEnd::Table) => {
-                b.in_table = false;
-                b.blocks.push(Block::Table {
+                b.flow.blocks.push(Block::Table {
+                    align: std::mem::take(&mut b.align),
                     header: std::mem::take(&mut b.header),
                     rows: std::mem::take(&mut b.rows),
                 });
             }
             Event::Start(Tag::TableHead) => {
-                b.in_head = true;
                 b.row.clear();
             }
             Event::End(TagEnd::TableHead) => {
-                b.in_head = false;
                 b.header = std::mem::take(&mut b.row);
             }
             Event::Start(Tag::TableRow) => b.row.clear(),
@@ -279,15 +422,16 @@ pub fn parse(text: &str) -> Vec<Block> {
                 let row = std::mem::take(&mut b.row);
                 b.rows.push(row);
             }
-            Event::Start(Tag::TableCell) => {}
+            Event::Start(Tag::TableCell) => b.enter(),
             Event::End(TagEnd::TableCell) => {
-                let cell = b.take_spans();
+                let cell = b.leave();
                 b.row.push(cell);
             }
             Event::Text(t) => b.push_text(&t, false),
             Event::Code(t) => b.push_text(&t, true),
-            Event::SoftBreak | Event::HardBreak => b.push_text(" ", false),
-            Event::Rule => b.blocks.push(Block::Rule),
+            Event::SoftBreak => b.push_text(" ", false),
+            Event::HardBreak => b.push_break(),
+            Event::Rule => b.flow.blocks.push(Block::Rule),
             _ => {}
         }
     }
@@ -295,7 +439,53 @@ pub fn parse(text: &str) -> Vec<Block> {
     // Flush any trailing spans.
     b.flush_paragraph();
 
-    b.blocks
+    b.flow.blocks
+}
+
+/// The YAML between the `---` lines a document opens with, and the text after
+/// it. Only at the very top: further down, `---` is a rule or a heading.
+fn front_matter(text: &str) -> Option<(&str, &str)> {
+    let mut lines = text.split_inclusive('\n');
+    let first = lines.next()?;
+    if first.trim_end() != "---" {
+        return None;
+    }
+    let start = first.len();
+    let mut end = start;
+    for line in lines {
+        if matches!(line.trim_end(), "---" | "...") {
+            return (end > start).then(|| (&text[start..end], &text[end + line.len()..]));
+        }
+        // `---` and a blank line is a rule.
+        if end == start && line.trim().is_empty() {
+            return None;
+        }
+        end += line.len();
+    }
+    None
+}
+
+/// Where the fenced code block around byte `offset` starts, if there is one.
+/// A fence that isn't closed runs to the end of the document.
+pub fn fence_at(text: &str, offset: usize) -> Option<usize> {
+    Parser::new(text)
+        .into_offset_iter()
+        .take_while(|(_, range)| range.start < offset)
+        .find_map(|(event, range)| match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) if offset <= range.end => {
+                Some(range.start)
+            }
+            _ => None,
+        })
+}
+
+/// Whether an HTML tag is a `<br>`, `<br/>` or `<br clear="all">`.
+fn is_br(html: &str) -> bool {
+    let name = html.trim_start_matches('<');
+    let name = name.split(|c: char| c.is_whitespace() || c == '/' || c == '>');
+    name.into_iter()
+        .next()
+        .is_some_and(|n| n.eq_ignore_ascii_case("br"))
 }
 
 /// The `src`, `alt` and pixel `width` of each `<img …>` tag in some HTML.
@@ -353,7 +543,7 @@ pub fn heading_size(level: u8) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, Block};
+    use super::{fence_at, parse, Block, Callout, Cell, ColumnAlign};
     use crate::language::Language;
 
     #[test]
@@ -459,11 +649,11 @@ mod tests {
     fn tables_and_images() {
         let blocks = parse("| a | b |\n|---|---|\n| 1 | **2** |\n\n![logo](img/logo.png)\n");
         match &blocks[0] {
-            Block::Table { header, rows } => {
+            Block::Table { header, rows, .. } => {
                 assert_eq!(header.len(), 2);
-                assert_eq!(header[0][0].text, "a");
+                assert_eq!(cell_text(&header[0]), "a");
                 assert_eq!(rows.len(), 1);
-                assert!(rows[0][1][0].bold);
+                assert!(matches!(&rows[0][1][0], Block::Paragraph(s) if s[0].bold));
             }
             other => panic!("{other:?}"),
         }
@@ -475,5 +665,156 @@ mod tests {
                 width: None,
             }
         );
+    }
+
+    /// A block's text; a quote's, item by item.
+    fn text(block: &Block) -> String {
+        match block {
+            Block::Heading(_, spans) | Block::Paragraph(spans) | Block::ListItem { spans, .. } => {
+                spans.iter().map(|s| s.text.as_str()).collect()
+            }
+            Block::Quote { blocks, .. } => {
+                format!(
+                    "[{}]",
+                    blocks.iter().map(text).collect::<Vec<_>>().join("|")
+                )
+            }
+            Block::Image { src, .. } => format!("<{src}>"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn cell_text(cell: &Cell) -> String {
+        cell.iter().map(text).collect::<Vec<_>>().join("|")
+    }
+
+    #[test]
+    fn front_matter_is_not_a_heading() {
+        for text in [
+            "---\ntitle: Hi\ntags: [a]\n---\n\n# Title\n",
+            "---\r\ntitle: Hi\r\ntags: [a]\r\n---\r\n\r\n# Title\r\n",
+        ] {
+            let blocks = parse(text);
+            assert_eq!(blocks.len(), 2, "{blocks:?}");
+            assert!(
+                matches!(&blocks[0], Block::Code { code, .. } if code.replace('\r', "") == "title: Hi\ntags: [a]")
+            );
+            assert!(matches!(blocks[1], Block::Heading(1, _)));
+        }
+        // A rule at the top, one further down, and a fence that never closes.
+        for text in [
+            "---\n\ntext\n\n---\n",
+            "text\n\n---\nx\n\n---\n",
+            "---\nx\n",
+        ] {
+            assert!(parse(text).contains(&Block::Rule), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn quotes_hold_blocks() {
+        let blocks = parse("> before\n>\n> - a\n> - b\n>\n> > inner\n>\n> after\n\nout\n");
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(text(&blocks[0]), "[before|a|b|[inner]|after]");
+        assert!(
+            matches!(&blocks[0], Block::Quote { callout: None, blocks } if matches!(blocks[1], Block::ListItem { depth: 1, .. }))
+        );
+        assert_eq!(text(&blocks[1]), "out");
+        // A quote in a list item leaves the list as it was.
+        let blocks = parse("1. one\n   > q\n2. two\n");
+        assert_eq!(text(&blocks[0]), "one");
+        assert_eq!(text(&blocks[1]), "[q]");
+        assert!(matches!(
+            blocks[2],
+            Block::ListItem {
+                number: Some(2),
+                depth: 1,
+                ..
+            }
+        ));
+        let blocks = parse("4. > q\n");
+        assert!(matches!(
+            &blocks[0],
+            Block::ListItem {
+                number: Some(4),
+                ..
+            }
+        ));
+        assert_eq!(text(&blocks[1]), "[q]");
+    }
+
+    #[test]
+    fn callouts_have_a_kind() {
+        for (tag, kind) in [
+            ("NOTE", Callout::Note),
+            ("TIP", Callout::Tip),
+            ("IMPORTANT", Callout::Important),
+            ("WARNING", Callout::Warning),
+            ("CAUTION", Callout::Caution),
+        ] {
+            let blocks = parse(&format!("> [!{tag}]\n> Mind **this**.\n"));
+            assert_eq!(blocks.len(), 1);
+            assert!(matches!(&blocks[0], Block::Quote { callout, .. } if *callout == Some(kind)));
+            assert_eq!(text(&blocks[0]), "[Mind this.]");
+        }
+        assert_eq!(text(&parse("> [!OTHER]\n> x\n")[0]), "[[!OTHER] x]");
+    }
+
+    #[test]
+    fn line_breaks_are_kept() {
+        for source in [
+            "a  \nb\n",
+            "a\\\nb\n",
+            "a<br>b\n",
+            "a<br />\nb\n",
+            "a<BR/> b\n",
+        ] {
+            assert_eq!(text(&parse(source)[0]), "a\nb", "{source:?}");
+        }
+        assert_eq!(text(&parse("a\nb\n")[0]), "a b");
+        // The break is never struck through, and none is left at the end.
+        match &parse("~~a<br>b~~<br>\n")[0] {
+            Block::Paragraph(s) => {
+                assert_eq!(s.len(), 3, "{s:?}");
+                assert!(s[0].strike && !s[1].strike && s[2].strike);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn table_cells_keep_images_and_breaks() {
+        let blocks = parse(
+            "| a | b |\n| - | - |\n| before ![x](x.png) after | 1<br>2 |\n| <img src=\"y.png\"> | |\n",
+        );
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        let Block::Table { rows, .. } = &blocks[0] else {
+            panic!("{blocks:?}")
+        };
+        let rows: Vec<Vec<String>> = rows
+            .iter()
+            .map(|r| r.iter().map(cell_text).collect())
+            .collect();
+        assert_eq!(rows[0], ["before |<x.png>| after", "1\n2"]);
+        assert_eq!(rows[1], ["<y.png>", ""]);
+    }
+
+    #[test]
+    fn table_columns_are_aligned() {
+        use ColumnAlign::*;
+        let blocks = parse("| a | b | c | d |\n| --- | :-- | :-: | --: |\n| 1 | 2 | 3 | 4 |\n");
+        assert!(
+            matches!(&blocks[0], Block::Table { align, .. } if *align == [Left, Left, Center, Right])
+        );
+    }
+
+    #[test]
+    fn fences_are_found_around_an_offset() {
+        let text = "- a\n\n```yaml\n- b\n```\n\n- c\n\n~~~\n- d";
+        let end_of = |s: &str| text.find(s).unwrap() + s.len();
+        assert_eq!(fence_at(text, end_of("- a")), None);
+        assert_eq!(fence_at(text, end_of("- b")), text.find("```yaml"));
+        assert_eq!(fence_at(text, end_of("- c")), None);
+        assert_eq!(fence_at(text, end_of("- d")), text.find("~~~"));
     }
 }

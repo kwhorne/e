@@ -13,7 +13,7 @@ use std::rc::Rc;
 use floem::peniko::Color;
 use floem::reactive::{RwSignal, SignalGet, SignalUpdate};
 use floem::text::{
-    Attrs, AttrsList, FamilyOwned, LineHeightValue, Style as TextStyle, TextLayout, Weight,
+    Align, Attrs, AttrsList, FamilyOwned, LineHeightValue, Style as TextStyle, TextLayout, Weight,
 };
 use floem::unit::Pct;
 use floem::views::{
@@ -23,7 +23,7 @@ use floem::views::{
 use floem::{AnyView, IntoView};
 
 use e_core::language::Language;
-use e_core::markdown::{self, heading_size, Block, Span};
+use e_core::markdown::{self, heading_size, Block, Callout, Cell, ColumnAlign, Span};
 
 use crate::state::AppState;
 use crate::theme;
@@ -53,7 +53,7 @@ fn shown(sp: &Span) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn layout(spans: &[Span], size: f32, base_bold: bool) -> TextLayout {
+fn layout(spans: &[Span], size: f32, base_bold: bool, align: ColumnAlign) -> TextLayout {
     let sans: Vec<FamilyOwned> = FamilyOwned::parse_list("sans-serif").collect();
     let mono: Vec<FamilyOwned> = FamilyOwned::parse_list(&theme::mono_family()).collect();
 
@@ -100,7 +100,12 @@ fn layout(spans: &[Span], size: f32, base_bold: bool) -> TextLayout {
         list.add_span(range, attrs);
     }
     let mut tl = TextLayout::new();
-    tl.set_text(&text, list, None);
+    let align = match align {
+        ColumnAlign::Left => None,
+        ColumnAlign::Center => Some(Align::Center),
+        ColumnAlign::Right => Some(Align::Right),
+    };
+    tl.set_text(&text, list, align);
     tl
 }
 
@@ -119,9 +124,19 @@ fn href_at(spans: &[Span], offset: usize) -> Option<String> {
 
 /// Selectable rich text for one block; a click on a link follows it.
 fn inline(spans: Vec<Span>, size: f32, bold: bool, ctx: &Ctx) -> floem::views::RichText {
+    inline_aligned(spans, size, bold, ColumnAlign::Left, ctx)
+}
+
+fn inline_aligned(
+    spans: Vec<Span>,
+    size: f32,
+    bold: bool,
+    align: ColumnAlign,
+    ctx: &Ctx,
+) -> floem::views::RichText {
     let for_layout = spans.clone();
     let on_link = ctx.on_link.clone();
-    rich_text(move || layout(&for_layout, size, bold))
+    rich_text(move || layout(&for_layout, size, bold, align))
         .selectable()
         .on_click_offset(move |off| {
             if let Some(href) = href_at(&spans, off) {
@@ -138,15 +153,7 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
         Block::Paragraph(spans) => inline(spans, 14.0, false, &ctx)
             .style(|s| s.width_full())
             .into_any(),
-        Block::Quote(spans) => inline(spans, 14.0, false, &ctx)
-            .style(|s| {
-                s.width_full()
-                    .padding_left(14.0)
-                    .border_left(3.0)
-                    .border_color(theme::border())
-                    .color(theme::fg_dim())
-            })
-            .into_any(),
+        Block::Quote { callout, blocks } => quote(callout, blocks, &ctx),
         Block::ListItem {
             depth,
             number,
@@ -185,8 +192,12 @@ fn block_view(block: Block, ctx: Ctx) -> AnyView {
                     .background(theme::border())
             })
             .into_any(),
-        Block::Table { header, rows } => table(header, rows, &ctx),
-        Block::Image { src, alt, width } => image(&src, &alt, width, &ctx),
+        Block::Table {
+            align,
+            header,
+            rows,
+        } => table(align, header, rows, &ctx),
+        Block::Image { src, alt, width } => image(&src, &alt, width, ColumnAlign::Left, &ctx),
     }
 }
 
@@ -263,22 +274,76 @@ fn code_block(language: Language, code: String) -> AnyView {
         .into_any()
 }
 
+fn callout_color(callout: Callout) -> Color {
+    match callout {
+        Callout::Note => theme::info(),
+        Callout::Tip => theme::success(),
+        Callout::Important => theme::keyword(),
+        Callout::Warning => theme::warning(),
+        Callout::Caution => theme::error(),
+    }
+}
+
+/// A quote's blocks behind a rule; a callout's in its colour, under its name.
+fn quote(callout: Option<Callout>, blocks: Vec<Block>, ctx: &Ctx) -> AnyView {
+    let title = callout.map(|c| {
+        label(move || c.title())
+            .style(move |s| {
+                s.font_size(13.0)
+                    .font_weight(Weight::BOLD)
+                    .color(callout_color(c))
+            })
+            .into_any()
+    });
+    let body = blocks.into_iter().map(|b| block_view(b, ctx.clone()));
+    stack_from_iter(title.into_iter().chain(body))
+        .style(move |s| {
+            s.flex_col()
+                .width_full()
+                .gap(8.0)
+                .padding_left(14.0)
+                .border_left(3.0)
+                .border_color(callout.map_or_else(theme::border, callout_color))
+        })
+        .into_any()
+}
+
+/// What a table cell holds, on its column's side.
+fn cell_view(cell: Cell, bold: bool, align: ColumnAlign, ctx: &Ctx) -> AnyView {
+    let blocks = cell.into_iter().map(|block| match block {
+        Block::Paragraph(spans) => inline_aligned(spans, 13.0, bold, align, ctx)
+            .style(move |s| {
+                let s = s.width_full();
+                match align {
+                    ColumnAlign::Left => s,
+                    ColumnAlign::Center => s.justify_center(),
+                    ColumnAlign::Right => s.justify_end(),
+                }
+            })
+            .into_any(),
+        Block::Image { src, alt, width } => image(&src, &alt, width, align, ctx),
+        other => block_view(other, ctx.clone()),
+    });
+    stack_from_iter(blocks)
+        .style(|s| {
+            s.flex_col()
+                .gap(4.0)
+                .flex_basis(0.0)
+                .flex_grow(1.0_f32)
+                .min_width(0.0)
+                .padding_horiz(10.0)
+                .padding_vert(6.0)
+        })
+        .into_any()
+}
+
 /// A table: the header row bold on the panel colour, cells sharing the width.
-fn table(header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>>, ctx: &Ctx) -> AnyView {
-    let row_view = |cells: Vec<Vec<Span>>, bold: bool, ctx: &Ctx| -> AnyView {
+fn table(align: Vec<ColumnAlign>, header: Vec<Cell>, rows: Vec<Vec<Cell>>, ctx: &Ctx) -> AnyView {
+    let row_view = |cells: Vec<Cell>, bold: bool, ctx: &Ctx| -> AnyView {
         let cells: Vec<AnyView> = cells
             .into_iter()
-            .map(|spans| {
-                inline(spans, 13.0, bold, ctx)
-                    .style(|s| {
-                        s.flex_basis(0.0)
-                            .flex_grow(1.0_f32)
-                            .min_width(0.0)
-                            .padding_horiz(10.0)
-                            .padding_vert(6.0)
-                    })
-                    .into_any()
-            })
+            .enumerate()
+            .map(|(i, cell)| cell_view(cell, bold, align.get(i).copied().unwrap_or_default(), ctx))
             .collect();
         stack_from_iter(cells)
             .style(move |s| {
@@ -312,7 +377,7 @@ fn table(header: Vec<Vec<Span>>, rows: Vec<Vec<Vec<Span>>>, ctx: &Ctx) -> AnyVie
 
 /// A local image, scaled to the column; a remote one or a missing file shows
 /// its alt text and where it was meant to come from.
-fn image(src: &str, alt: &str, width: Option<u32>, ctx: &Ctx) -> AnyView {
+fn image(src: &str, alt: &str, width: Option<u32>, align: ColumnAlign, ctx: &Ctx) -> AnyView {
     let placeholder = |why: &str| -> AnyView {
         let text = if alt.is_empty() {
             format!("🖼 {src}  ({why})")
@@ -368,7 +433,14 @@ fn image(src: &str, alt: &str, width: Option<u32>, ctx: &Ctx) -> AnyView {
         }
     });
     stack((picture, cap))
-        .style(|s| s.flex_col().width_full().items_start())
+        .style(move |s| {
+            let s = s.flex_col().width_full();
+            match align {
+                ColumnAlign::Left => s.items_start(),
+                ColumnAlign::Center => s.items_center(),
+                ColumnAlign::Right => s.items_end(),
+            }
+        })
         .into_any()
 }
 
@@ -561,6 +633,57 @@ pub fn markdown_preview(state: AppState) -> impl IntoView {
             s.hide()
         }
     })
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::{layout, markdown, Block, ColumnAlign};
+
+    /// Where each drawn line starts.
+    fn line_starts(source: &str, align: ColumnAlign, width: Option<f32>) -> Vec<f32> {
+        let Block::Paragraph(spans) = &markdown::parse(source)[0] else {
+            panic!("not a paragraph: {source}")
+        };
+        let mut tl = layout(spans, 13.0, false, align);
+        if let Some(w) = width {
+            tl.set_size(w, f32::MAX);
+        }
+        tl.layout_runs()
+            .map(|run| run.glyphs.first().map_or(0.0, |g| g.x))
+            .collect()
+    }
+
+    #[test]
+    fn cells_align_every_line_and_break_only_where_told() {
+        for align in [ColumnAlign::Left, ColumnAlign::Center, ColumnAlign::Right] {
+            for source in ["12", "A **bold** cell of `text`", "Æøå, 1 234,50 kr"] {
+                assert_eq!(
+                    line_starts(source, align, None).len(),
+                    1,
+                    "{source} {align:?}"
+                );
+            }
+        }
+        let source = "a much longer line<br>1";
+        let left = line_starts(source, ColumnAlign::Left, None);
+        let center = line_starts(source, ColumnAlign::Center, None);
+        let right = line_starts(source, ColumnAlign::Right, None);
+        assert_eq!((left.len(), center.len(), right.len()), (2, 2, 2));
+        assert!(
+            left[1] < center[1] && center[1] < right[1],
+            "{left:?} {center:?} {right:?}"
+        );
+        // Wrapped to a narrow column, too.
+        let narrow = line_starts(
+            "some words that wrap in a cell",
+            ColumnAlign::Right,
+            Some(70.0),
+        );
+        assert!(
+            narrow.len() > 1 && narrow.iter().any(|x| *x > 0.0),
+            "{narrow:?}"
+        );
+    }
 }
 
 #[cfg(test)]

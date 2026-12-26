@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Callouts in the Markdown preview.** `> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`,
+  `[!WARNING]` and `[!CAUTION]` show their name and colour instead of the tag.
+- **Table columns are aligned in the Markdown preview** as `:--`, `:-:` and
+  `--:` say.
+
+### Fixed
+
+- **`⌘B` or `⌘I` twice on a word takes the markers off again.** The second
+  press didn't see the markers just outside the selection: `**word**` became
+  `****word****`, and `_word_` turned bold.
+- **Enter in a fenced code block no longer continues a list.** After `- x` in a
+  ` ```yaml ` block it added another `- `.
+- **The Markdown preview shows YAML front matter as a block of its own**, not
+  as a rule and a heading.
+- **Images in table cells stay in the table** in the Markdown preview, with the
+  text around them.
+- **Line breaks are kept in the Markdown preview**: `<br>`, two trailing spaces
+  and a trailing `\`.
+- **Lists, code, images and nested quotes inside a quote stay inside it** in
+  the Markdown preview.
+
 ## [0.36.0] - 2026-12-09
 
 ### Added

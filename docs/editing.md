@@ -41,15 +41,19 @@ language its fence names — ` ```php `, ` ```blade `, ` ```rust `, ` ```go `,
 **preview beside the editor** that follows your scrolling and updates as you
 type: headings, paragraphs, quotes, bulleted, numbered and task lists
 (`- [ ]`, `- [x]`), fenced code coloured in its language with a Copy button,
-tables, horizontal rules, struck-through text, links (click to open — a URL in
-the browser, a relative `.md` in the editor) and local images, including an
-HTML `<img src="…" width="…">` such as a README's centred logo. Text in the
-preview is selectable. The preview stays open until you turn it off; `Esc`
+tables with their columns aligned (`:--`, `:-:`, `--:`) and images in their
+cells, GitHub's callouts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`,
+`[!CAUTION]`), line breaks (`<br>` or two trailing spaces), horizontal rules,
+struck-through text, links (click to open — a URL in the browser, a relative
+`.md` in the editor) and local images, including an HTML
+`<img src="…" width="…">` such as a README's centred logo. YAML front matter is
+shown as a block at the top. Text in the preview is selectable. The preview stays open until you turn it off; `Esc`
 leaves it alone.
 
 Writing: **Enter** at the end of a list item, task or quote starts the next
-one (numbered lists count on); Enter on an empty item ends the list. **`⌘B`**
-and **`⌘I`** wrap the selection in `**`/`_` (or unwrap it), **`⌘K`** makes a
+one (numbered lists count on); Enter on an empty item ends the list. In a
+fenced code block Enter is a plain newline. **`⌘B`** and **`⌘I`** wrap the
+selection in `**`/`_`, or unwrap it when pressed again, **`⌘K`** makes a
 link from the selection, using the clipboard when it holds a URL, and
 **`⌘⇧X`** toggles the task box on the line. Typing `` ` `` with a selection
 wraps it in a code span.

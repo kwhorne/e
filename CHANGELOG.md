@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-26
+
 ### Added
 
 - **Markdown: Format Table** in the command palette lines up the table the
@@ -3297,7 +3299,8 @@ PRD, phases 1–5. The Database panel (⌘3) is now a complete daily driver.
 - Light/dark themes (`F8`), auto-save, format & trim on save.
 - Session persistence per workspace and a workspace-wide problems panel.
 
-[Unreleased]: https://github.com/kwhorne/e/compare/v0.38.0...HEAD
+[Unreleased]: https://github.com/kwhorne/e/compare/v0.39.0...HEAD
+[0.39.0]: https://github.com/kwhorne/e/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/kwhorne/e/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/kwhorne/e/compare/v0.36.0...v0.37.0
 [0.36.0]: https://github.com/kwhorne/e/compare/v0.35.1...v0.36.0

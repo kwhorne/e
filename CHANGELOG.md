@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.1] - 2026-12-26
+
 ### Changed
 
 - **e is built with a pinned Rust, 1.101.0**, the same in CI, in the releases
@@ -3326,7 +3328,8 @@ PRD, phases 1–5. The Database panel (⌘3) is now a complete daily driver.
 - Light/dark themes (`F8`), auto-save, format & trim on save.
 - Session persistence per workspace and a workspace-wide problems panel.
 
-[Unreleased]: https://github.com/kwhorne/e/compare/v0.41.0...HEAD
+[Unreleased]: https://github.com/kwhorne/e/compare/v0.41.1...HEAD
+[0.41.1]: https://github.com/kwhorne/e/compare/v0.41.0...v0.41.1
 [0.41.0]: https://github.com/kwhorne/e/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/kwhorne/e/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/kwhorne/e/compare/v0.38.0...v0.39.0

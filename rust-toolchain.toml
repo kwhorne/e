@@ -1,0 +1,8 @@
+# The Rust that e is built, linted and released with, here and in CI. rustup
+# reads this and installs it by itself. Each new Rust brings new Clippy lints,
+# so moving to one is a commit of its own rather than a CI run that turns red.
+[toolchain]
+channel = "1.101.0"
+# rust-analyzer and rust-src are for the editor: rustup's `rust-analyzer` runs
+# the one that belongs to this toolchain.
+components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]

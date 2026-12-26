@@ -29,12 +29,13 @@ jobs:
           - aarch64-apple-darwin
           - x86_64-apple-darwin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - name: Install Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
@@ -47,7 +48,7 @@ jobs:
           shasum -a 256 e-${{ matrix.target }}.tar.gz > e-${{ matrix.target }}.tar.gz.sha256
 
       - name: Attach to release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: |
@@ -66,12 +67,13 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - name: Install Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
 
       # Floem (winit + wgpu/vello) + rfd + the DB drivers' TLS. Matches Floem's
@@ -93,7 +95,7 @@ jobs:
           sha256sum e-${{ matrix.target }}.tar.gz > e-${{ matrix.target }}.tar.gz.sha256
 
       - name: Attach to release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: |

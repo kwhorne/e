@@ -431,10 +431,11 @@ fn typing_marks_the_file_and_undo_unmarks_it() {
     let s = app.wait_for("the edit", |s| s["editor"]["dirty"] == true);
     assert_eq!(lines_of(&s, "changes"), [9], "the changed line is marked");
     app.keys(&["cmd+z"]);
-    let s = app.wait_for("undo back to the saved text", |s| {
+    app.wait_for("undo back to the saved text", |s| {
         s["editor"]["dirty"] == false
     });
-    assert!(lines_of(&s, "changes").is_empty());
+    // The markers are worked out once typing pauses, a moment after the undo.
+    app.wait_for("the mark to go", |s| lines_of(s, "changes").is_empty());
 }
 
 /// Connect to `e`'s socket. With many windows up at once, macOS sometimes

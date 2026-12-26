@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **e is built with a pinned Rust, 1.101.0**, the same in CI, in the releases
+  and on your own machine: rustup reads it from `rust-toolchain.toml`. Nothing
+  in the editor itself has changed since 0.41.0.
+
 ## [0.41.0] - 2026-12-26
 
 ### Added

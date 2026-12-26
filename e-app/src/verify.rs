@@ -247,6 +247,19 @@ impl AppState {
     }
 }
 
+/// Verify: a route measured before and after a change.
+///
+/// `Copy`, like `AppState`: signals and handles only.
+#[derive(Clone, Copy)]
+pub struct VerifyPanel {
+    /// The in-progress "verify the fix" session, if any (see [`crate::verify`]).
+    pub session: floem::reactive::RwSignal<Option<crate::verify::VerifySession>>,
+    /// A verify measurement (baseline or after) is in flight.
+    pub busy: floem::reactive::RwSignal<bool>,
+    /// Whether the verify panel is open (single source of truth for visibility).
+    pub open: floem::reactive::RwSignal<bool>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,17 +352,4 @@ mod tests {
         assert!(s.contains("→"));
         assert!(s.contains("-4"));
     }
-}
-
-/// Verify: a route measured before and after a change.
-///
-/// `Copy`, like `AppState`: signals and handles only.
-#[derive(Clone, Copy)]
-pub struct VerifyPanel {
-    /// The in-progress "verify the fix" session, if any (see [`crate::verify`]).
-    pub session: floem::reactive::RwSignal<Option<crate::verify::VerifySession>>,
-    /// A verify measurement (baseline or after) is in flight.
-    pub busy: floem::reactive::RwSignal<bool>,
-    /// Whether the verify panel is open (single source of truth for visibility).
-    pub open: floem::reactive::RwSignal<bool>,
 }

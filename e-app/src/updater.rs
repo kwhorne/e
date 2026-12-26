@@ -483,6 +483,19 @@ fn swap_bundle(current: &Path, new: &Path, aside: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The in-app updater's notice.
+///
+/// `Copy`, like `AppState`: signals and handles only.
+#[derive(Clone, Copy)]
+pub struct UpdatePanel {
+    /// The available update, if GitHub reports a newer release.
+    pub info: floem::reactive::RwSignal<Option<crate::updater::UpdateInfo>>,
+    /// Progress of the current check/install.
+    pub status: floem::reactive::RwSignal<crate::updater::UpdateStatus>,
+    /// Whether the changelog is expanded in the update notice.
+    pub notes_open: floem::reactive::RwSignal<bool>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,17 +813,4 @@ mod tests {
         assert_eq!(std::fs::read_to_string(current.join("v")).unwrap(), "new");
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// The in-app updater's notice.
-///
-/// `Copy`, like `AppState`: signals and handles only.
-#[derive(Clone, Copy)]
-pub struct UpdatePanel {
-    /// The available update, if GitHub reports a newer release.
-    pub info: floem::reactive::RwSignal<Option<crate::updater::UpdateInfo>>,
-    /// Progress of the current check/install.
-    pub status: floem::reactive::RwSignal<crate::updater::UpdateStatus>,
-    /// Whether the changelog is expanded in the update notice.
-    pub notes_open: floem::reactive::RwSignal<bool>,
 }

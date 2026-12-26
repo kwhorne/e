@@ -860,6 +860,27 @@ fn compose_mount_in(text: &str, root: &Path) -> Option<String> {
     None
 }
 
+/// The debugger (F5): its session, where it stopped, its panel.
+///
+/// `Copy`, like `AppState`: signals and handles only.
+#[derive(Clone, Copy)]
+pub struct DebugPanel {
+    pub open: floem::reactive::RwSignal<bool>,
+    pub status: floem::reactive::RwSignal<String>,
+    pub thread: floem::reactive::RwSignal<i64>,
+    pub frames: floem::reactive::RwSignal<Vec<crate::debug::DebugFrame>>,
+    pub vars: floem::reactive::RwSignal<Vec<crate::debug::DebugVar>>,
+    pub output: floem::reactive::RwSignal<Vec<String>>,
+    /// Breakpoints keyed by file path → 1-based line numbers.
+    pub breakpoints: floem::reactive::RwSignal<std::collections::HashMap<String, Vec<u32>>>,
+    /// The live adapter client, if a session is running.
+    pub client: floem::reactive::RwSignal<Option<std::sync::Arc<e_dap::DapClient>>>,
+    /// What the running debug session owns (its event effect), disposed when
+    /// the session ends, so a finished session's events no longer reach the
+    /// next one.
+    pub session: floem::reactive::RwSignal<Option<floem::reactive::Scope>>,
+}
+
 #[cfg(test)]
 mod path_mapping_tests {
     use super::*;
@@ -1088,25 +1109,4 @@ services:
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// The debugger (F5): its session, where it stopped, its panel.
-///
-/// `Copy`, like `AppState`: signals and handles only.
-#[derive(Clone, Copy)]
-pub struct DebugPanel {
-    pub open: floem::reactive::RwSignal<bool>,
-    pub status: floem::reactive::RwSignal<String>,
-    pub thread: floem::reactive::RwSignal<i64>,
-    pub frames: floem::reactive::RwSignal<Vec<crate::debug::DebugFrame>>,
-    pub vars: floem::reactive::RwSignal<Vec<crate::debug::DebugVar>>,
-    pub output: floem::reactive::RwSignal<Vec<String>>,
-    /// Breakpoints keyed by file path → 1-based line numbers.
-    pub breakpoints: floem::reactive::RwSignal<std::collections::HashMap<String, Vec<u32>>>,
-    /// The live adapter client, if a session is running.
-    pub client: floem::reactive::RwSignal<Option<std::sync::Arc<e_dap::DapClient>>>,
-    /// What the running debug session owns (its event effect), disposed when
-    /// the session ends, so a finished session's events no longer reach the
-    /// next one.
-    pub session: floem::reactive::RwSignal<Option<floem::reactive::Scope>>,
 }

@@ -215,7 +215,7 @@ impl Translator {
                     .and_then(|c| c.get("amount"))
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
-                let percent = (size > 0).then(|| used as f64 * 100.0 / size as f64);
+                let percent = (size > 0).then_some(used as f64 * 100.0 / size as f64);
                 // As Elyra's session stats, which the reducer reads already.
                 out.push(AgentEvent::Response {
                     id: None,

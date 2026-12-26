@@ -490,6 +490,19 @@ fn clockwork_prompt(r: &RuntimeReq) -> String {
     )
 }
 
+/// Runtime Insight: the requests the app served and the lenses they put in the code.
+///
+/// `Copy`, like `AppState`: signals and handles only.
+#[derive(Clone, Copy)]
+pub struct RuntimePanel {
+    pub open: floem::reactive::RwSignal<bool>,
+    /// What the editor shows at controller methods; see [`crate::runtime_lens`].
+    pub lenses: floem::reactive::RwSignal<std::sync::Arc<Vec<crate::runtime_lens::Lens>>>,
+    pub reqs: floem::reactive::RwSignal<Vec<RuntimeReq>>,
+    pub expanded: floem::reactive::RwSignal<Option<String>>,
+    pub polling: floem::reactive::RwSignal<bool>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,17 +598,4 @@ mod tests {
         // With capture on, an empty chain is just empty.
         assert!(r.detail_lines(Some(true)).is_empty());
     }
-}
-
-/// Runtime Insight: the requests the app served and the lenses they put in the code.
-///
-/// `Copy`, like `AppState`: signals and handles only.
-#[derive(Clone, Copy)]
-pub struct RuntimePanel {
-    pub open: floem::reactive::RwSignal<bool>,
-    /// What the editor shows at controller methods; see [`crate::runtime_lens`].
-    pub lenses: floem::reactive::RwSignal<std::sync::Arc<Vec<crate::runtime_lens::Lens>>>,
-    pub reqs: floem::reactive::RwSignal<Vec<RuntimeReq>>,
-    pub expanded: floem::reactive::RwSignal<Option<String>>,
-    pub polling: floem::reactive::RwSignal<bool>,
 }

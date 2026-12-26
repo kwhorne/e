@@ -210,50 +210,6 @@ fn absolute_args(args: &[String], cwd: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-#[cfg(test)]
-mod detach_tests {
-    use super::absolute_args;
-    use std::path::Path;
-
-    #[test]
-    fn path_arguments_become_absolute_and_flags_pass_through() {
-        let cwd = std::env::temp_dir();
-        let out = absolute_args(
-            &["--foreground".into(), ".".into(), "/etc/hosts".into()],
-            &cwd,
-        );
-        assert_eq!(out[0], "--foreground");
-        assert_eq!(
-            Path::new(&out[1]),
-            cwd.canonicalize().unwrap_or(cwd.clone())
-        );
-        assert!(Path::new(&out[2]).is_absolute());
-        // A file named like a flag, after `--`, is a path like any other.
-        let out = absolute_args(&["--".into(), "-V".into()], &cwd);
-        assert_eq!(out[0], "--");
-        assert!(Path::new(&out[1]).is_absolute(), "{out:?}");
-    }
-
-    #[test]
-    fn a_launch_from_the_dock_opens_home_not_the_root() {
-        use super::bare_launch_root;
-        use std::path::PathBuf;
-        let home = Some("/Users/someone".into());
-        assert_eq!(
-            bare_launch_root(PathBuf::from("/"), home.clone()),
-            PathBuf::from("/Users/someone")
-        );
-        assert_eq!(
-            bare_launch_root(PathBuf::from("/srv/app"), home),
-            PathBuf::from("/srv/app")
-        );
-        assert_eq!(
-            bare_launch_root(PathBuf::from("/"), None),
-            PathBuf::from("/")
-        );
-    }
-}
-
 /// Raise the soft limit on open files. Launched from the Dock it is 256, and
 /// a Laravel project's language servers, file watchers, terminals and agent
 /// socket run out of that — `e.log` had intelephense and laravel-lsp failing
@@ -1127,4 +1083,48 @@ fn app_view() -> impl IntoView {
             state.open_external(ev.path.clone());
         }
     })
+}
+
+#[cfg(test)]
+mod detach_tests {
+    use super::absolute_args;
+    use std::path::Path;
+
+    #[test]
+    fn path_arguments_become_absolute_and_flags_pass_through() {
+        let cwd = std::env::temp_dir();
+        let out = absolute_args(
+            &["--foreground".into(), ".".into(), "/etc/hosts".into()],
+            &cwd,
+        );
+        assert_eq!(out[0], "--foreground");
+        assert_eq!(
+            Path::new(&out[1]),
+            cwd.canonicalize().unwrap_or(cwd.clone())
+        );
+        assert!(Path::new(&out[2]).is_absolute());
+        // A file named like a flag, after `--`, is a path like any other.
+        let out = absolute_args(&["--".into(), "-V".into()], &cwd);
+        assert_eq!(out[0], "--");
+        assert!(Path::new(&out[1]).is_absolute(), "{out:?}");
+    }
+
+    #[test]
+    fn a_launch_from_the_dock_opens_home_not_the_root() {
+        use super::bare_launch_root;
+        use std::path::PathBuf;
+        let home = Some("/Users/someone".into());
+        assert_eq!(
+            bare_launch_root(PathBuf::from("/"), home.clone()),
+            PathBuf::from("/Users/someone")
+        );
+        assert_eq!(
+            bare_launch_root(PathBuf::from("/srv/app"), home),
+            PathBuf::from("/srv/app")
+        );
+        assert_eq!(
+            bare_launch_root(PathBuf::from("/"), None),
+            PathBuf::from("/")
+        );
+    }
 }

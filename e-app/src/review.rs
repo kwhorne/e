@@ -599,6 +599,46 @@ impl AppState {
     }
 }
 
+/// Session review (⌘⌥V): the changeset, its flags and the ship gate.
+///
+/// `Copy`, like `AppState`: signals and handles only.
+#[derive(Clone, Copy)]
+pub struct ReviewPanel {
+    pub open: floem::reactive::RwSignal<bool>,
+    /// Counts what the panel was asked to show (the session, pull request
+    /// #N): a diff read for an earlier one is dropped when it comes in, so a
+    /// slow #10 can't land in #20, or in the session with its Revert.
+    pub load: floem::reactive::RwSignal<u64>,
+    pub changeset: floem::reactive::RwSignal<e_review::Changeset>,
+    /// Commit the session started at; `None` = review everything uncommitted.
+    pub base: floem::reactive::RwSignal<Option<String>>,
+    /// Review just one agent turn: its before and after trees. `None` reviews
+    /// the session.
+    pub turn: floem::reactive::RwSignal<Option<(String, String)>>,
+    pub selected: floem::reactive::RwSignal<Option<String>>,
+    pub busy: floem::reactive::RwSignal<bool>,
+    /// Automated diff inspections over the changeset.
+    pub flags: floem::reactive::RwSignal<Vec<e_review::flags::Flag>>,
+    /// A branch/commit/PR is being created.
+    pub shipping: floem::reactive::RwSignal<bool>,
+    /// The agent's written summary of the session (used as the PR description);
+    /// set over the sync socket by `{"method":"review_summary"}`.
+    pub summary: floem::reactive::RwSignal<Option<String>>,
+    /// Measured evidence for the routes this changeset touches, once replayed.
+    /// `None` until someone asks for it — replaying hits the running app.
+    pub evidence: floem::reactive::RwSignal<Option<Vec<e_verify::RouteEvidence>>>,
+    pub evidence_busy: floem::reactive::RwSignal<bool>,
+    /// The pull request under review, instead of the session.
+    pub pr: floem::reactive::RwSignal<Option<e_core::github::PullRequest>>,
+    /// What couldn't be checked in it, or why it couldn't be read.
+    pub pr_note: floem::reactive::RwSignal<Option<String>>,
+    /// The list of open pull requests is showing, to pick one.
+    pub picking: floem::reactive::RwSignal<bool>,
+    pub pulls: floem::reactive::RwSignal<Vec<e_core::github::PullRequest>>,
+    /// "Asking GitHub…", why the list couldn't be had, or empty once it is.
+    pub pulls_status: floem::reactive::RwSignal<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,44 +687,4 @@ mod tests {
         assert!(flags[0].message.starts_with("GET orders/{order} hands"));
         let _ = std::fs::remove_dir_all(&root);
     }
-}
-
-/// Session review (⌘⌥V): the changeset, its flags and the ship gate.
-///
-/// `Copy`, like `AppState`: signals and handles only.
-#[derive(Clone, Copy)]
-pub struct ReviewPanel {
-    pub open: floem::reactive::RwSignal<bool>,
-    /// Counts what the panel was asked to show (the session, pull request
-    /// #N): a diff read for an earlier one is dropped when it comes in, so a
-    /// slow #10 can't land in #20, or in the session with its Revert.
-    pub load: floem::reactive::RwSignal<u64>,
-    pub changeset: floem::reactive::RwSignal<e_review::Changeset>,
-    /// Commit the session started at; `None` = review everything uncommitted.
-    pub base: floem::reactive::RwSignal<Option<String>>,
-    /// Review just one agent turn: its before and after trees. `None` reviews
-    /// the session.
-    pub turn: floem::reactive::RwSignal<Option<(String, String)>>,
-    pub selected: floem::reactive::RwSignal<Option<String>>,
-    pub busy: floem::reactive::RwSignal<bool>,
-    /// Automated diff inspections over the changeset.
-    pub flags: floem::reactive::RwSignal<Vec<e_review::flags::Flag>>,
-    /// A branch/commit/PR is being created.
-    pub shipping: floem::reactive::RwSignal<bool>,
-    /// The agent's written summary of the session (used as the PR description);
-    /// set over the sync socket by `{"method":"review_summary"}`.
-    pub summary: floem::reactive::RwSignal<Option<String>>,
-    /// Measured evidence for the routes this changeset touches, once replayed.
-    /// `None` until someone asks for it — replaying hits the running app.
-    pub evidence: floem::reactive::RwSignal<Option<Vec<e_verify::RouteEvidence>>>,
-    pub evidence_busy: floem::reactive::RwSignal<bool>,
-    /// The pull request under review, instead of the session.
-    pub pr: floem::reactive::RwSignal<Option<e_core::github::PullRequest>>,
-    /// What couldn't be checked in it, or why it couldn't be read.
-    pub pr_note: floem::reactive::RwSignal<Option<String>>,
-    /// The list of open pull requests is showing, to pick one.
-    pub picking: floem::reactive::RwSignal<bool>,
-    pub pulls: floem::reactive::RwSignal<Vec<e_core::github::PullRequest>>,
-    /// "Asking GitHub…", why the list couldn't be had, or empty once it is.
-    pub pulls_status: floem::reactive::RwSignal<String>,
 }

@@ -679,6 +679,23 @@ pub fn migrations_panel(state: AppState) -> impl IntoView {
     })
 }
 
+/// Migrations: their status, the panel and the drift bar.
+///
+/// `Copy`, like `AppState`: signals and handles only.
+#[derive(Clone, Copy)]
+pub struct MigrationsPanel {
+    /// The Migrations panel.
+    pub open: floem::reactive::RwSignal<bool>,
+    pub list: floem::reactive::RwSignal<Vec<crate::migrations::Migration>>,
+    pub error: floem::reactive::RwSignal<String>,
+    pub loading: floem::reactive::RwSignal<bool>,
+    /// Where the database and the checkout disagree on migrations, shown in
+    /// a bar above the editor; `None` when they agree.
+    pub drift: floem::reactive::RwSignal<Option<e_laravel::migration_drift::Drift>>,
+    /// The drift last waved away, which doesn't come back until it changes.
+    pub drift_dismissed: floem::reactive::RwSignal<Option<e_laravel::migration_drift::Drift>>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,21 +712,4 @@ mod tests {
         // Nothing to migrate: the header alone parses to nothing.
         assert!(parse_status("  Migration name .... Batch / Status\n").is_empty());
     }
-}
-
-/// Migrations: their status, the panel and the drift bar.
-///
-/// `Copy`, like `AppState`: signals and handles only.
-#[derive(Clone, Copy)]
-pub struct MigrationsPanel {
-    /// The Migrations panel.
-    pub open: floem::reactive::RwSignal<bool>,
-    pub list: floem::reactive::RwSignal<Vec<crate::migrations::Migration>>,
-    pub error: floem::reactive::RwSignal<String>,
-    pub loading: floem::reactive::RwSignal<bool>,
-    /// Where the database and the checkout disagree on migrations, shown in
-    /// a bar above the editor; `None` when they agree.
-    pub drift: floem::reactive::RwSignal<Option<e_laravel::migration_drift::Drift>>,
-    /// The drift last waved away, which doesn't come back until it changes.
-    pub drift_dismissed: floem::reactive::RwSignal<Option<e_laravel::migration_drift::Drift>>,
 }

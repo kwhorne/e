@@ -258,22 +258,6 @@ fn output_tail(text: &str, max: usize) -> &str {
     &text[n..]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::output_tail;
-
-    #[test]
-    fn tail_never_splits_a_character() {
-        let text = format!("x{}", "✓".repeat(2000));
-        for max in 0..10 {
-            let tail = output_tail(&text, max);
-            assert!(tail.len() <= max);
-            assert!(tail.chars().all(|c| c == '✓'));
-        }
-        assert_eq!(output_tail("short", 4000), "short");
-    }
-}
-
 /// The Tests panel and the fix-to-green loop.
 ///
 /// `Copy`, like `AppState`: signals and handles only.
@@ -298,4 +282,20 @@ pub struct TestsPanel {
     /// forget how the others ended. Read for the gutter's test marks; kept on
     /// disk so the marks are back on the next launch.
     pub outcomes: floem::reactive::RwSignal<Vec<crate::testrun::TestCase>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_tail;
+
+    #[test]
+    fn tail_never_splits_a_character() {
+        let text = format!("x{}", "✓".repeat(2000));
+        for max in 0..10 {
+            let tail = output_tail(&text, max);
+            assert!(tail.len() <= max);
+            assert!(tail.chars().all(|c| c == '✓'));
+        }
+        assert_eq!(output_tail("short", 4000), "short");
+    }
 }

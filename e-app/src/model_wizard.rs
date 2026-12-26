@@ -1177,6 +1177,23 @@ pub fn model_wizard_panel(state: AppState) -> impl IntoView {
     })
 }
 
+/// The model wizard: its spec, its plan and the panel.
+///
+/// `Copy`, like `AppState`: signals and handles only.
+#[derive(Clone, Copy)]
+pub struct ModelWizardPanel {
+    pub open: floem::reactive::RwSignal<bool>,
+    /// `true` when the panel was opened for a pivot table.
+    pub pivot: floem::reactive::RwSignal<bool>,
+    /// Bumped on open so the panel swaps in the right template.
+    pub reset: floem::reactive::RwSignal<u64>,
+    pub doc:
+        floem::reactive::RwSignal<Option<std::rc::Rc<dyn floem::views::editor::text::Document>>>,
+    /// Preview: the files the current spec would create, or its errors.
+    pub files: floem::reactive::RwSignal<Vec<String>>,
+    pub errors: floem::reactive::RwSignal<Vec<String>>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1385,21 +1402,4 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// The model wizard: its spec, its plan and the panel.
-///
-/// `Copy`, like `AppState`: signals and handles only.
-#[derive(Clone, Copy)]
-pub struct ModelWizardPanel {
-    pub open: floem::reactive::RwSignal<bool>,
-    /// `true` when the panel was opened for a pivot table.
-    pub pivot: floem::reactive::RwSignal<bool>,
-    /// Bumped on open so the panel swaps in the right template.
-    pub reset: floem::reactive::RwSignal<u64>,
-    pub doc:
-        floem::reactive::RwSignal<Option<std::rc::Rc<dyn floem::views::editor::text::Document>>>,
-    /// Preview: the files the current spec would create, or its errors.
-    pub files: floem::reactive::RwSignal<Vec<String>>,
-    pub errors: floem::reactive::RwSignal<Vec<String>>,
 }

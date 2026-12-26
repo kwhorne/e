@@ -323,6 +323,181 @@ pub fn skeleton(sql: &str) -> String {
     }
 }
 
+// ── evidence for a changeset ────────────────────────────────────────────
+
+/// What one route measured, for the record attached to a pull request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteEvidence {
+    /// `GET /orders`, as a reviewer would recognise it.
+    pub label: String,
+    /// The measurement with the change applied. Absent when the route was
+    /// attributed but not replayed.
+    pub metrics: Option<RequestMetrics>,
+    /// The same route measured *without* the change. Present only when the
+    /// working tree could be stashed and restored around a second replay —
+    /// which is what turns "this route costs 95 ms" into "this change took it
+    /// from 340 ms to 95 ms".
+    pub baseline: Option<RequestMetrics>,
+    /// Whether query data was visible at all. False means the app exposed no
+    /// Clockwork, so an empty query list means "we could not see" rather than
+    /// "there were none" — and the query and N+1 columns must say so instead of
+    /// reporting a confident zero.
+    pub queries_visible: bool,
+    /// Why it wasn't measured, when it wasn't.
+    pub note: Option<String>,
+}
+
+impl RouteEvidence {
+    /// The before/after verdict, when both halves were measured.
+    pub fn comparison(&self) -> Option<Comparison> {
+        Some(compare(self.baseline.as_ref()?, self.metrics.as_ref()?))
+    }
+}
+
+/// How the N+1 column reads when both sides were measured.
+fn n1_cell(before: bool, after: bool) -> &'static str {
+    match (before, after) {
+        (true, false) => "**removed**",
+        (false, true) => "**introduced**",
+        (true, true) => "yes",
+        (false, false) => "no",
+    }
+}
+
+/// One word for a verdict, for the table.
+fn verdict_word(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Improved => "improved",
+        Verdict::NoChange => "no change",
+        Verdict::Regressed => "**regressed**",
+        Verdict::Broke => "**broke**",
+    }
+}
+
+/// Render measured routes as the "Evidence" section of a pull request.
+///
+/// The point of the section is that a reviewer can tell measurement from
+/// assertion. Routes that were *not* measured stay in the table with their
+/// reason rather than being dropped, and `unattributed` is stated outright:
+/// "we measured 3 routes" reads very differently when 40 files went untraced.
+pub fn evidence_markdown(
+    rows: &[RouteEvidence],
+    unattributed: usize,
+    caveats: &[String],
+) -> String {
+    if rows.is_empty() && unattributed == 0 {
+        return String::new();
+    }
+    let mut s = String::from("## Evidence\n\n");
+    if rows.is_empty() {
+        s.push_str("No route could be traced to these changes, so nothing was measured.\n");
+    } else if rows.iter().any(|r| r.baseline.is_some()) {
+        // Before/after: here the *change* is the subject, not the current state.
+        s.push_str(
+            "| Route | Status | Time | Queries | N+1 | Verdict |\n| --- | ---: | ---: | ---: | --- | --- |\n",
+        );
+        for r in rows {
+            match (&r.baseline, &r.metrics) {
+                (Some(b), Some(a)) => {
+                    let c = compare(b, a);
+                    s.push_str(&format!(
+                        "| `{}` | {} | {:.0} → {:.0} ms | {} | {} | {} |\n",
+                        r.label,
+                        if c.status_changed {
+                            format!("{} → {}", b.status, a.status)
+                        } else {
+                            a.status.to_string()
+                        },
+                        b.ms,
+                        a.ms,
+                        if r.queries_visible {
+                            format!("{} → {}", b.query_count, a.query_count)
+                        } else {
+                            "—".into()
+                        },
+                        if r.queries_visible {
+                            n1_cell(c.n1_before, c.n1_after).to_string()
+                        } else {
+                            "not visible".into()
+                        },
+                        verdict_word(c.verdict),
+                    ));
+                }
+                // Measured after the change but not before — the stash failed,
+                // or this route was added by the change and has no "before".
+                (None, Some(a)) => s.push_str(&format!(
+                    "| `{}` | {} | {:.0} ms | {} | {} | {} |\n",
+                    r.label,
+                    a.status,
+                    a.ms,
+                    if r.queries_visible {
+                        a.query_count.to_string()
+                    } else {
+                        "—".into()
+                    },
+                    if r.queries_visible {
+                        if a.has_n_plus_one() { "**yes**" } else { "no" }.to_string()
+                    } else {
+                        "not visible".into()
+                    },
+                    r.note.as_deref().unwrap_or("after only"),
+                )),
+                _ => s.push_str(&format!(
+                    "| `{}` | — | — | — | — | {} |\n",
+                    r.label,
+                    r.note.as_deref().unwrap_or("not measured"),
+                )),
+            }
+        }
+    } else {
+        s.push_str(
+            "| Route | Status | Time | Queries | N+1 |\n| --- | ---: | ---: | ---: | --- |\n",
+        );
+        for r in rows {
+            match &r.metrics {
+                Some(m) => s.push_str(&format!(
+                    "| `{}` | {} | {:.0} ms | {} | {} |\n",
+                    r.label,
+                    m.status,
+                    m.ms,
+                    if r.queries_visible {
+                        m.query_count.to_string()
+                    } else {
+                        "—".into()
+                    },
+                    if r.queries_visible {
+                        if m.has_n_plus_one() { "**yes**" } else { "no" }.to_string()
+                    } else {
+                        "not visible".into()
+                    },
+                )),
+                None => s.push_str(&format!(
+                    "| `{}` | — | — | — | {} |\n",
+                    r.label,
+                    r.note.as_deref().unwrap_or("not measured"),
+                )),
+            }
+        }
+    }
+    let measured = rows.iter().filter(|r| r.metrics.is_some()).count();
+    s.push_str(&format!(
+        "\nMeasured {measured} of {} attributed route(s)",
+        rows.len()
+    ));
+    if unattributed > 0 {
+        s.push_str(&format!(
+            "; {unattributed} changed file(s) could not be traced to a route"
+        ));
+    }
+    s.push_str(".\n");
+    // Anything that makes the numbers less trustworthy is stated next to them,
+    // not left for the reader to work out.
+    for c in caveats {
+        s.push_str(&format!("\n> {c}\n"));
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::{evidence_markdown, RouteEvidence};
@@ -816,179 +991,4 @@ mod tests {
         assert_eq!(s.queries.len(), 2);
         assert_eq!(s.queries[1].duration_ms, 3.0);
     }
-}
-
-// ── evidence for a changeset ────────────────────────────────────────────
-
-/// What one route measured, for the record attached to a pull request.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RouteEvidence {
-    /// `GET /orders`, as a reviewer would recognise it.
-    pub label: String,
-    /// The measurement with the change applied. Absent when the route was
-    /// attributed but not replayed.
-    pub metrics: Option<RequestMetrics>,
-    /// The same route measured *without* the change. Present only when the
-    /// working tree could be stashed and restored around a second replay —
-    /// which is what turns "this route costs 95 ms" into "this change took it
-    /// from 340 ms to 95 ms".
-    pub baseline: Option<RequestMetrics>,
-    /// Whether query data was visible at all. False means the app exposed no
-    /// Clockwork, so an empty query list means "we could not see" rather than
-    /// "there were none" — and the query and N+1 columns must say so instead of
-    /// reporting a confident zero.
-    pub queries_visible: bool,
-    /// Why it wasn't measured, when it wasn't.
-    pub note: Option<String>,
-}
-
-impl RouteEvidence {
-    /// The before/after verdict, when both halves were measured.
-    pub fn comparison(&self) -> Option<Comparison> {
-        Some(compare(self.baseline.as_ref()?, self.metrics.as_ref()?))
-    }
-}
-
-/// How the N+1 column reads when both sides were measured.
-fn n1_cell(before: bool, after: bool) -> &'static str {
-    match (before, after) {
-        (true, false) => "**removed**",
-        (false, true) => "**introduced**",
-        (true, true) => "yes",
-        (false, false) => "no",
-    }
-}
-
-/// One word for a verdict, for the table.
-fn verdict_word(v: Verdict) -> &'static str {
-    match v {
-        Verdict::Improved => "improved",
-        Verdict::NoChange => "no change",
-        Verdict::Regressed => "**regressed**",
-        Verdict::Broke => "**broke**",
-    }
-}
-
-/// Render measured routes as the "Evidence" section of a pull request.
-///
-/// The point of the section is that a reviewer can tell measurement from
-/// assertion. Routes that were *not* measured stay in the table with their
-/// reason rather than being dropped, and `unattributed` is stated outright:
-/// "we measured 3 routes" reads very differently when 40 files went untraced.
-pub fn evidence_markdown(
-    rows: &[RouteEvidence],
-    unattributed: usize,
-    caveats: &[String],
-) -> String {
-    if rows.is_empty() && unattributed == 0 {
-        return String::new();
-    }
-    let mut s = String::from("## Evidence\n\n");
-    if rows.is_empty() {
-        s.push_str("No route could be traced to these changes, so nothing was measured.\n");
-    } else if rows.iter().any(|r| r.baseline.is_some()) {
-        // Before/after: here the *change* is the subject, not the current state.
-        s.push_str(
-            "| Route | Status | Time | Queries | N+1 | Verdict |\n| --- | ---: | ---: | ---: | --- | --- |\n",
-        );
-        for r in rows {
-            match (&r.baseline, &r.metrics) {
-                (Some(b), Some(a)) => {
-                    let c = compare(b, a);
-                    s.push_str(&format!(
-                        "| `{}` | {} | {:.0} → {:.0} ms | {} | {} | {} |\n",
-                        r.label,
-                        if c.status_changed {
-                            format!("{} → {}", b.status, a.status)
-                        } else {
-                            a.status.to_string()
-                        },
-                        b.ms,
-                        a.ms,
-                        if r.queries_visible {
-                            format!("{} → {}", b.query_count, a.query_count)
-                        } else {
-                            "—".into()
-                        },
-                        if r.queries_visible {
-                            n1_cell(c.n1_before, c.n1_after).to_string()
-                        } else {
-                            "not visible".into()
-                        },
-                        verdict_word(c.verdict),
-                    ));
-                }
-                // Measured after the change but not before — the stash failed,
-                // or this route was added by the change and has no "before".
-                (None, Some(a)) => s.push_str(&format!(
-                    "| `{}` | {} | {:.0} ms | {} | {} | {} |\n",
-                    r.label,
-                    a.status,
-                    a.ms,
-                    if r.queries_visible {
-                        a.query_count.to_string()
-                    } else {
-                        "—".into()
-                    },
-                    if r.queries_visible {
-                        if a.has_n_plus_one() { "**yes**" } else { "no" }.to_string()
-                    } else {
-                        "not visible".into()
-                    },
-                    r.note.as_deref().unwrap_or("after only"),
-                )),
-                _ => s.push_str(&format!(
-                    "| `{}` | — | — | — | — | {} |\n",
-                    r.label,
-                    r.note.as_deref().unwrap_or("not measured"),
-                )),
-            }
-        }
-    } else {
-        s.push_str(
-            "| Route | Status | Time | Queries | N+1 |\n| --- | ---: | ---: | ---: | --- |\n",
-        );
-        for r in rows {
-            match &r.metrics {
-                Some(m) => s.push_str(&format!(
-                    "| `{}` | {} | {:.0} ms | {} | {} |\n",
-                    r.label,
-                    m.status,
-                    m.ms,
-                    if r.queries_visible {
-                        m.query_count.to_string()
-                    } else {
-                        "—".into()
-                    },
-                    if r.queries_visible {
-                        if m.has_n_plus_one() { "**yes**" } else { "no" }.to_string()
-                    } else {
-                        "not visible".into()
-                    },
-                )),
-                None => s.push_str(&format!(
-                    "| `{}` | — | — | — | {} |\n",
-                    r.label,
-                    r.note.as_deref().unwrap_or("not measured"),
-                )),
-            }
-        }
-    }
-    let measured = rows.iter().filter(|r| r.metrics.is_some()).count();
-    s.push_str(&format!(
-        "\nMeasured {measured} of {} attributed route(s)",
-        rows.len()
-    ));
-    if unattributed > 0 {
-        s.push_str(&format!(
-            "; {unattributed} changed file(s) could not be traced to a route"
-        ));
-    }
-    s.push_str(".\n");
-    // Anything that makes the numbers less trustworthy is stated next to them,
-    // not left for the reader to work out.
-    for c in caveats {
-        s.push_str(&format!("\n> {c}\n"));
-    }
-    s
 }

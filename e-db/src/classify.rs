@@ -30,6 +30,9 @@ pub(crate) enum Tok {
     Open,
     Close,
     Eq,
+    /// A `;`. Only [`scan`] gives these for what follows a statement;
+    /// [`spans`] leaves them out.
+    Semi,
     /// A `'…'` string or `$$ … $$` body. Only [`spans`] gives these; the
     /// rules here never see them.
     Str,
@@ -132,21 +135,119 @@ fn dollar_tag(chars: &[char], i: usize) -> Option<usize> {
     (chars.get(j) == Some(&'$')).then_some(j + 1 - i)
 }
 
+/// The tokens the rules look at: no strings, and a `;` only where another
+/// statement follows it.
 fn tokens(sql: &str, d: Dialect) -> Vec<Tok> {
-    spans(sql, d)
+    let mut toks: Vec<Tok> = scan(sql, d, false)
         .into_iter()
         .map(|(t, _)| t)
         .filter(|t| *t != Tok::Str)
-        .collect()
+        .collect();
+    while toks.last() == Some(&Tok::Semi) {
+        toks.pop();
+    }
+    toks
+}
+
+/// Where the statements of `sql` end: the byte offset of every `;` that ends
+/// one. Not those inside the body of a trigger or a routine, `BEGIN … END`,
+/// which is part of the statement that creates it.
+pub(crate) fn statement_ends(sql: &str, d: Dialect) -> Vec<usize> {
+    let toks = scan(sql, d, false);
+    let word = |i: usize| match toks.get(i) {
+        Some((Tok::Word(w), _)) => Some(w.as_str()),
+        _ => None,
+    };
+    let mut ends = Vec::new();
+    // Where the statement started, and how deep in blocks we are.
+    let (mut start, mut depth) = (0usize, 0usize);
+    let mut body = false;
+    for (i, (t, r)) in toks.iter().enumerate() {
+        match t {
+            Tok::Semi if depth == 0 => {
+                ends.push(r.start);
+                (start, body) = (i + 1, false);
+            }
+            // `CREATE [OR REPLACE] [DEFINER = a@b] [TEMP] TRIGGER …`.
+            Tok::Word(w)
+                if matches!(w.as_str(), "trigger" | "procedure" | "function" | "event") =>
+            {
+                body |= word(start) == Some("create") && i - start <= 8;
+            }
+            Tok::Word(w) if body && matches!(w.as_str(), "begin" | "case") => {
+                // `END CASE` closes one.
+                if i == 0 || word(i - 1) != Some("end") {
+                    depth += 1;
+                }
+            }
+            // `END IF` and the like close what isn't counted.
+            Tok::Word(w) if body && w == "end" => {
+                let inner = matches!(
+                    word(i + 1),
+                    Some("if" | "loop" | "while" | "repeat" | "for")
+                );
+                if !inner {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    ends
+}
+
+/// What a statement does to the transaction it runs in.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Tx {
+    /// Opens one (`BEGIN`, `START TRANSACTION`).
+    Begins,
+    /// Ends it, one way or the other. In MySQL, DDL commits it.
+    Ends,
+    /// MySQL's `SET autocommit = 0`: every statement after it opens one.
+    AutocommitOff,
+    AutocommitOn,
+}
+
+/// What `sql` does to a MySQL session's transaction, if anything. (SQLite
+/// tells by itself whether one is open.)
+pub(crate) fn mysql_tx(sql: &str) -> Option<Tx> {
+    let words: Vec<String> = tokens(sql, MYSQLISH)
+        .into_iter()
+        .filter_map(|t| match t {
+            Tok::Word(w) | Tok::Quoted(w) => Some(w),
+            _ => None,
+        })
+        .collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["begin", ..] | ["start", "transaction", ..] => Some(Tx::Begins),
+        ["rollback", "to", ..] | ["rollback", "work", "to", ..] => None,
+        [.., "and", "chain"] if matches!(words[0], "commit" | "rollback") => Some(Tx::Begins),
+        ["commit" | "rollback", ..] => Some(Tx::Ends),
+        ["create" | "drop", "temporary", ..] => None,
+        ["create" | "drop" | "alter" | "truncate" | "rename" | "grant" | "revoke", ..] => {
+            Some(Tx::Ends)
+        }
+        ["set", rest @ ..] => match rest.iter().position(|w| *w == "autocommit") {
+            Some(i) => match rest.get(i + 1) {
+                Some(&"0" | &"off" | &"false") => Some(Tx::AutocommitOff),
+                _ => Some(Tx::AutocommitOn),
+            },
+            None => None,
+        },
+        _ => None,
+    }
 }
 
 /// The tokens with where each one is in `sql`, as a byte range (a quoted
 /// name's includes its quotes).
 pub(crate) fn spans(sql: &str, d: Dialect) -> Vec<(Tok, std::ops::Range<usize>)> {
-    scan(sql, d, false)
+    let mut toks = scan(sql, d, false);
+    toks.retain(|(t, _)| *t != Tok::Semi);
+    toks
 }
 
-/// [`spans`], with the comments too when `comments`.
+/// The tokens with every `;`, and with the comments too when `comments`.
 fn scan(sql: &str, d: Dialect, comments: bool) -> Vec<(Tok, std::ops::Range<usize>)> {
     let chars: Vec<char> = sql.chars().collect();
     // The byte offset of each char, and of the end.
@@ -278,6 +379,10 @@ fn scan(sql: &str, d: Dialect, comments: bool) -> Vec<(Tok, std::ops::Range<usiz
                 out.push((Tok::Close, byte(i)..byte(i + 1)));
                 i += 1;
             }
+            ';' => {
+                out.push((Tok::Semi, byte(i)..byte(i + 1)));
+                i += 1;
+            }
             '=' => {
                 out.push((Tok::Eq, byte(i)..byte(i + 1)));
                 i += 1;
@@ -311,8 +416,8 @@ fn first_word(toks: &[Tok]) -> Option<&str> {
     })
 }
 
-/// Whether the statement hands back a result set (and so should be run as a
-/// query rather than an execute). Leading comments don't count.
+/// Whether the statement is a query, and so has a grid to show even when the
+/// server names no columns for it. Leading comments don't count.
 pub(crate) fn returns_rows(sql: &str) -> bool {
     matches!(
         first_word(&tokens(sql, MYSQLISH)),
@@ -386,6 +491,11 @@ fn read_only_in(sql: &str, d: Dialect) -> bool {
             _ => false,
         })
     };
+    // Sent as one, they run as one: `SELECT 1; CALL purge()`. Only a single
+    // statement can be vouched for.
+    if toks.contains(&Tok::Semi) {
+        return false;
+    }
     match first_word(&toks) {
         Some("select" | "with" | "values" | "table" | "show" | "describe" | "desc") => !writes(),
         // A plain EXPLAIN only plans; EXPLAIN ANALYZE runs the statement.
@@ -470,7 +580,7 @@ fn destructive_in(sql: &str, d: Dialect) -> Option<&'static str> {
                 // words — not `FOR UPDATE`, `ON DELETE CASCADE` or
                 // `ON DUPLICATE KEY UPDATE`.
                 let verb = i == 0
-                    || matches!(toks.get(i - 1), Some(Tok::Open | Tok::Close))
+                    || matches!(toks.get(i - 1), Some(Tok::Open | Tok::Close | Tok::Semi))
                     || matches!(
                         word(i - 1),
                         Some("explain" | "analyze" | "analyse" | "verbose")
@@ -526,6 +636,43 @@ pub fn is_destructive(sql: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_statement_can_be_vouched_for() {
+        for sql in [
+            "EXPLAIN SELECT 1; DELETE FROM users",
+            "SELECT 1; SET SESSION TRANSACTION READ WRITE",
+            "SELECT 1; CALL p()",
+            "SELECT 1; REPLACE t VALUES (1)",
+            "SELECT 1 /* ; */; CALL p()",
+        ] {
+            assert!(!is_read_only(sql), "{sql}");
+        }
+        for sql in ["SELECT 1;", "SELECT 1 ; ; -- done", "SELECT ';'"] {
+            assert!(is_read_only(sql), "{sql}");
+        }
+        assert!(is_rollback("ROLLBACK;"));
+        assert!(!is_rollback("ROLLBACK; DELETE FROM t"));
+        assert!(is_destructive("SELECT 1; DELETE FROM t").is_some());
+    }
+
+    #[test]
+    fn what_a_statement_does_to_mysqls_transaction() {
+        for (sql, want) in [
+            ("begin", Some(Tx::Begins)),
+            ("/* x */ START TRANSACTION READ ONLY", Some(Tx::Begins)),
+            ("COMMIT", Some(Tx::Ends)),
+            ("COMMIT AND CHAIN", Some(Tx::Begins)),
+            ("ROLLBACK TO SAVEPOINT a", None),
+            ("SET @@autocommit = 0", Some(Tx::AutocommitOff)),
+            ("SET SESSION autocommit = ON", Some(Tx::AutocommitOn)),
+            ("CREATE TEMPORARY TABLE t (a int)", None),
+            ("ALTER TABLE t ADD b int", Some(Tx::Ends)),
+            ("UPDATE t SET a = 1", None),
+        ] {
+            assert_eq!(mysql_tx(sql), want, "{sql}");
+        }
+    }
 
     #[test]
     fn destruction_is_found_past_comments_and_inside_statements() {

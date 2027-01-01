@@ -117,6 +117,34 @@ pub(crate) fn unchecked_lookup_flags(
     out
 }
 
+/// Put `path` back as it was before the `turn`, or else in `base`.
+fn revert_file(
+    root: &std::path::Path,
+    base: &str,
+    turn: Option<&(String, String)>,
+    path: &str,
+    old_path: Option<&str>,
+) -> Result<(), String> {
+    use e_core::git;
+    let mut paths = vec![path.to_string()];
+    paths.extend(old_path.map(String::from));
+    if let Some((before, after)) = turn {
+        let report = git::undo_tree_change(root, before, after, &paths)?;
+        return match report.skipped.first() {
+            Some(p) => Err(format!("{p} has changed since that turn")),
+            None => Ok(()),
+        };
+    }
+    // The old name of a renamed file first: then there is a copy of it again.
+    for p in paths.iter().rev() {
+        let file = root.join(p);
+        if !git::restore_from(root, base, p)? && file.symlink_metadata().is_ok() {
+            crate::platform::trash(&file)?;
+        }
+    }
+    Ok(())
+}
+
 impl AppState {
     /// Remember where the current agent session started, so the review shows
     /// exactly what the session changed. Called when an agent is started.
@@ -276,32 +304,70 @@ impl AppState {
         }
     }
 
-    /// Undo one file from the session: delete it if the session created it,
-    /// otherwise restore it from `HEAD`.
+    /// Undo one file of the review, once asked: back to how it was before, or
+    /// to the Trash when it wasn't there. The review lists everything that
+    /// isn't committed, so either can be the user's own work.
     pub fn review_revert_file(&self, path: &str) {
+        let state = *self;
+        let Some(file) = self
+            .review
+            .changeset
+            .with_untracked(|cs| cs.get(path).cloned())
+        else {
+            return;
+        };
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let turn = self.review.turn.get_untracked();
+        let (title, detail, action) = match (&turn, file.kind) {
+            (Some(_), _) => (
+                format!("Undo this turn's changes to “{name}”?"),
+                "It goes back to how it was before the turn.",
+                "Undo",
+            ),
+            (None, ChangeKind::Added) => (
+                format!("Delete “{name}”?"),
+                "It wasn't there before, so there is nothing to go back to: it goes to the Trash.",
+                "Move to Trash",
+            ),
+            (None, _) => (
+                format!("Revert “{name}”?"),
+                "All its changes since are thrown away, yours as well as the agent's. \
+                 This can't be undone.",
+                "Revert",
+            ),
+        };
+        self.ui.confirm.set(Some(crate::dialogs::Confirm {
+            title,
+            detail: detail.into(),
+            action,
+            on_confirm: std::rc::Rc::new(move || state.review_revert_now(&file, turn.clone())),
+        }));
+    }
+
+    fn review_revert_now(&self, file: &e_review::FileChange, turn: Option<(String, String)>) {
         let Some(root) = self.agent_repo_root() else {
             return;
         };
-        let kind = self
+        let base = self
             .review
-            .changeset
-            .with_untracked(|cs| cs.get(path).map(|f| f.kind));
-        let res = match kind {
-            Some(ChangeKind::Added) => {
-                std::fs::remove_file(root.join(path)).map_err(|e| e.to_string())
-            }
-            _ => e_core::git::discard(&root, path),
-        };
-        match res {
-            Ok(()) => {
-                self.review.changeset.update(|cs| cs.remove(path));
-                self.check_external_changes();
-                self.refresh_git_status();
-                Self::notify(&format!("Reverted {path}"));
-                self.refresh_review();
-            }
-            Err(e) => Self::notify(&format!("Revert failed: {e}")),
-        }
+            .base
+            .get_untracked()
+            .unwrap_or_else(|| "HEAD".to_string());
+        let (state, path, old_path) = (*self, file.path.clone(), file.old_path.clone());
+        let shown = path.clone();
+        self.spawn_bg(
+            move || revert_file(&root, &base, turn.as_ref(), &path, old_path.as_deref()),
+            move |res: Result<(), String>| match res {
+                Ok(()) => {
+                    state.review.changeset.update(|cs| cs.remove(&shown));
+                    state.check_external_changes();
+                    state.refresh_git_status();
+                    Self::notify(&format!("Reverted {shown}"));
+                    state.refresh_review();
+                }
+                Err(e) => Self::notify(&format!("Revert failed: {e}")),
+            },
+        );
     }
 
     // ---- Automated flags (phase 3) --------------------------------------

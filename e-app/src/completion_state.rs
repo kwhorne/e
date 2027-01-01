@@ -29,6 +29,33 @@ use crate::{builtin_completion, framework_completion, snippets};
 /// (which is not a real editor buffer), so its accept path edits the console doc.
 pub(crate) const CONSOLE_COMP_ID: u64 = u64::MAX;
 
+/// Where `range` of the text `then` is in `now`, when all that was typed in
+/// between is in one place outside it; `None` when it was typed inside it.
+fn carried(then: &str, now: &str, range: (usize, usize)) -> Option<(usize, usize)> {
+    let (a, b) = (then.as_bytes(), now.as_bytes());
+    let same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    if same == a.len() && same == b.len() {
+        return Some(range);
+    }
+    let rest = a.len().min(b.len()) - same;
+    let tail = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take(rest)
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (s, e) = range;
+    if e <= same {
+        Some(range)
+    } else if s >= a.len() - tail {
+        let moved = |o: usize| o + b.len() - a.len();
+        Some((moved(s), moved(e)))
+    } else {
+        None
+    }
+}
+
 /// Where `p`, a position in the text `before` a completion went in at
 /// `insert_start`, is now that what follows has moved by `delta` bytes.
 fn moved_offset(before: &Rope, p: lsp_types::Position, insert_start: usize, delta: isize) -> usize {
@@ -934,7 +961,7 @@ impl AppState {
     ) {
         let (source, item) = untag_source(item);
         if let Some(extra) = item.additional_text_edits.clone().filter(|e| !e.is_empty()) {
-            self.apply_additional_edits(buf, &extra, before, insert_start, delta);
+            self.apply_additional_edits(buf, &extra, before, insert_start, delta, None);
             return;
         }
         let (Some(source), Some(uri)) = (source, buf.uri.clone()) else {
@@ -950,6 +977,8 @@ impl AppState {
         let bid = buf.id;
         let app = *self;
         let before = before.clone();
+        // The server may take a moment, and the user goes on typing.
+        let then = buf.doc.text();
         self.spawn_bg(
             move || client.resolve_completion(&uri, &item).ok(),
             move |resolved: Option<CompletionItem>| {
@@ -960,7 +989,14 @@ impl AppState {
                     return;
                 };
                 if let Some(buf) = app.buffer_by_id(bid) {
-                    app.apply_additional_edits(&buf, &extra, &before, insert_start, delta);
+                    app.apply_additional_edits(
+                        &buf,
+                        &extra,
+                        &before,
+                        insert_start,
+                        delta,
+                        Some(&then),
+                    );
                 }
             },
         );
@@ -968,7 +1004,8 @@ impl AppState {
 
     /// Apply edits the server computed *before* our completion insert, so in
     /// the text `before` it: anything at or past `insert_start` has moved by
-    /// `delta` bytes since. Applied
+    /// `delta` bytes since. `then` is the text right after the insert, when
+    /// more may have been typed since. Applied
     /// last-first so earlier offsets stay valid, and the caret is carried along
     /// (direct document edits don't move it).
     fn apply_additional_edits(
@@ -978,6 +1015,7 @@ impl AppState {
         before: &Rope,
         insert_start: usize,
         delta: isize,
+        then: Option<&Rope>,
     ) {
         let Some(editor) = buf.editor.get_untracked() else {
             return;
@@ -990,6 +1028,16 @@ impl AppState {
                 (s, at(e.range.end).max(s), e.new_text.clone())
             })
             .collect();
+        if let Some(then) = then {
+            let (then, now) = (then.to_string(), buf.doc.text().to_string());
+            for (s, e, _) in &mut offs {
+                let Some(range) = carried(&then, &now, (*s, *e)) else {
+                    Self::notify("The import wasn't added: the text there has changed meanwhile");
+                    return;
+                };
+                (*s, *e) = range;
+            }
+        }
         let caret = editor.cursor.get_untracked().offset();
         let caret_shift: isize = offs
             .iter()
@@ -1395,6 +1443,31 @@ mod source_tag_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server answered after more was typed above the import.
+    #[test]
+    fn a_late_import_goes_where_its_line_is_now() {
+        let before = Rope::from("useSt\n\nimport { a }\n");
+        let p = lsp_types::Position {
+            line: 2,
+            character: 10,
+        };
+        let o = moved_offset(&before, p, 0, 3);
+        let (then, now) = (
+            "useState\n\nimport { a }\n",
+            "useState(0)\n\nimport { a }\n",
+        );
+        let want = now.find(" }").unwrap();
+        assert_ne!(o, want, "the text has moved on");
+        assert_eq!(carried(then, now, (o, o)), Some((want, want)));
+        // Typed below it, or not at all: still there.
+        assert_eq!(carried(then, &format!("{then}x"), (o, o)), Some((o, o)));
+        assert_eq!(carried(then, then, (o, o)), Some((o, o)));
+        // Written over: nowhere.
+        assert_eq!(carried(then, "useState\n\nconst b\n", (o, o + 2)), None);
+        // Letters repeated are not counted twice.
+        assert_eq!(carried("aa|", "aaa|", (2, 2)), Some((2, 2)));
+    }
 
     /// Counted in the new text and then moved, an import below the caret was
     /// written three characters too far along.

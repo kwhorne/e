@@ -1035,6 +1035,18 @@ impl LspClient {
         }
     }
 
+    /// [`positions`](Self::positions) for a question about to be asked: how the
+    /// server counts is only settled once it has started, so this waits for it.
+    fn positions_to_ask(&self, method: &str, timeout: Duration) -> Result<Positions<'_>> {
+        if !self.wait_ready(timeout) {
+            return Err(anyhow!(
+                "language server `{}` is not ready for `{method}`",
+                self.inner.name
+            ));
+        }
+        Ok(self.positions())
+    }
+
     fn positions(&self) -> Positions<'_> {
         Positions::new(&self.inner)
     }
@@ -1200,7 +1212,7 @@ impl LspClient {
         character: u32,
         trigger: Option<char>,
     ) -> Result<Vec<CompletionItem>> {
-        let mut cv = self.positions();
+        let mut cv = self.positions_to_ask("textDocument/completion", Duration::from_secs(5))?;
         let context = match trigger {
             Some(c) => json!({ "triggerKind": 2, "triggerCharacter": c.to_string() }),
             None => json!({ "triggerKind": 1 }),
@@ -1229,7 +1241,7 @@ impl LspClient {
     /// Fill in a completion item's lazy parts (documentation, and the
     /// `additionalTextEdits` that add a `use` import). Blocking.
     pub fn resolve_completion(&self, uri: &str, item: &CompletionItem) -> Result<CompletionItem> {
-        let mut cv = self.positions();
+        let mut cv = self.positions_to_ask("completionItem/resolve", Duration::from_secs(3))?;
         let mut out = item.clone();
         cv.item_to_server(uri, &mut out);
         let res = self.request(
@@ -1250,7 +1262,7 @@ impl LspClient {
         line: u32,
         character: u32,
     ) -> Result<Option<(String, u32, u32)>> {
-        let mut cv = self.positions();
+        let mut cv = self.positions_to_ask("textDocument/definition", Duration::from_secs(5))?;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": self.server_position(&mut cv, uri, line, character)
@@ -1286,7 +1298,7 @@ impl LspClient {
         line: u32,
         character: u32,
     ) -> Result<Vec<(String, u32, u32)>> {
-        let mut cv = self.positions();
+        let mut cv = self.positions_to_ask("textDocument/references", Duration::from_secs(5))?;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": self.server_position(&mut cv, uri, line, character),
@@ -1357,7 +1369,7 @@ impl LspClient {
         end_char: u32,
         diagnostics: &[Diagnostic],
     ) -> Result<Vec<CodeActionItem>> {
-        let mut cv = self.positions();
+        let mut cv = self.positions_to_ask("textDocument/codeAction", Duration::from_secs(5))?;
         let mut range = Range::new(
             Position::new(start_line, start_char),
             Position::new(end_line, end_char),
@@ -1497,7 +1509,7 @@ impl LspClient {
         character: u32,
         new_name: &str,
     ) -> Result<WorkspaceEdit> {
-        let mut cv = self.positions();
+        let mut cv = self.positions_to_ask("textDocument/rename", Duration::from_secs(8))?;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": self.server_position(&mut cv, uri, line, character),
@@ -1517,7 +1529,7 @@ impl LspClient {
         line: u32,
         character: u32,
     ) -> Result<Option<SignatureInfo>> {
-        let mut cv = self.positions();
+        let mut cv = self.positions_to_ask("textDocument/signatureHelp", Duration::from_secs(5))?;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": self.server_position(&mut cv, uri, line, character)
@@ -1549,7 +1561,7 @@ impl LspClient {
     /// Request hover text at a position. Blocking; call off the UI thread.
     /// A newer request cancels an older one still in flight.
     pub fn hover(&self, uri: &str, line: u32, character: u32) -> Result<Option<String>> {
-        let mut cv = self.positions();
+        let mut cv = self.positions_to_ask("textDocument/hover", Duration::from_secs(5))?;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": self.server_position(&mut cv, uri, line, character)
@@ -2426,6 +2438,37 @@ mod tests {
         let body = &frame[frame.iter().position(|&b| b == b'{').unwrap()..];
         let v: Value = serde_json::from_slice(body).unwrap();
         v["method"].as_str().unwrap_or("").to_string()
+    }
+
+    /// Asked while the server was still starting, a position was counted in
+    /// UTF-16 also for one that then settled on UTF-8.
+    #[test]
+    fn a_question_during_startup_is_asked_in_the_servers_units() {
+        let (client, frames) = offline_client(STARTING);
+        let uri = "file:///p/a.rs";
+        client.did_open(uri, "rust", 1, "let ø = foo;");
+        std::thread::scope(|scope| {
+            // `foo` is at column 9 in the editor's bytes, 8 in UTF-16.
+            scope.spawn(|| client.rename(uri, 0, 9, "bar"));
+            std::thread::sleep(Duration::from_millis(200));
+            client
+                .inner
+                .encoding
+                .store(PositionEncoding::Utf8.as_u8(), Ordering::SeqCst);
+            client.inner.set_ready(READY);
+            let asked = loop {
+                let frame = frames
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("a rename");
+                if method_of(&frame) == "textDocument/rename" {
+                    break frame;
+                }
+            };
+            let body = &asked[asked.iter().position(|&b| b == b'{').unwrap()..];
+            let v: Value = serde_json::from_slice(body).unwrap();
+            client.inner.pending.lock().unwrap().clear();
+            assert_eq!(v["params"]["position"]["character"], 9, "{v}");
+        });
     }
 
     #[test]

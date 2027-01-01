@@ -673,7 +673,9 @@ mod tests {
     fn a_large_paste_into_a_busy_program_returns_at_once() {
         let mut term = Terminal::spawn("/bin/sh", Path::new("/"), &[], 24, 80, Box::new(|| {}))
             .expect("a shell in a pty");
-        term.write(b"stty raw -echo; echo ready; sleep 20\n");
+        // `ready` on a line of its own: a shell slow to start shows its prompt
+        // only after what was typed, and would put it right there.
+        term.write(b"stty raw -echo; printf '\\r\\nready'; sleep 20\n");
         assert!(wait_for(|| term.screen_text().contains("\nready")));
         assert!(
             returns(move || term.paste(&"x".repeat(200_000))),

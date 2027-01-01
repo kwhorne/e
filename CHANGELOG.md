@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Colours for Makefiles.** Targets, variables and conditionals, with the
+  commands under a target coloured as the shell script they are. `GNUmakefile`
+  and `.mk` files are recognised too.
+
 ## [0.44.0] - 2027-01-01
 
 ### Added

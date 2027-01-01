@@ -219,6 +219,14 @@ fn grammar(language: Language) -> Option<Grammar> {
             String::new(),
             String::new(),
         ),
+        // The query that comes with the grammar is written for another
+        // editor's names, and mostly for what this one has no colour for.
+        Language::Makefile => (
+            tree_sitter_make::LANGUAGE.into(),
+            MAKE_QUERY.into(),
+            String::new(),
+            String::new(),
+        ),
         // Blade (Laravel/Livewire) and Vue SFCs are HTML-dominant; use the
         // HTML grammar so tags, attributes and Tailwind classes highlight.
         Language::Html | Language::Blade | Language::Vue => (
@@ -260,6 +268,28 @@ const SHELL_ALSO: &str = r#"
 (expansion (variable_name) @variable)
 (special_variable_name) @variable
 (heredoc_end) @string
+"#;
+
+const MAKE_QUERY: &str = r#"
+(comment) @comment
+(targets (word) @function)
+(prerequisites (word) @string)
+(variable_assignment name: (word) @property)
+(variable_assignment value: (text) @string)
+(define_directive name: (word) @property)
+(variable_reference (word) @constant)
+(substitution_reference (word) @constant)
+(automatic_variable) @constant
+(function_call function: _ @function)
+(shell_function "shell" @function)
+["ifeq" "ifneq" "ifdef" "ifndef" "else" "endif" "define" "endef" "vpath"
+ "undefine" "export" "unexport" "override" "private" "include" "sinclude"
+ "-include"] @keyword
+["=" ":=" "::=" "?=" "+=" "!="] @operator
+(recipe_line ["@" "-" "+"] @operator)
+(include_directive filenames: (list (word) @string))
+["(" ")" "{" "}" ":" "&:" "::" "|" ";" ","] @punctuation
+["$" "$$"] @operator
 "#;
 
 /// Move a query's catch-all patterns — a bare node with one capture, like
@@ -366,8 +396,60 @@ fn spans_for(language: Language, text: &str) -> Vec<Span> {
         // Standalone SQL (the database console) uses the SQL grammar directly.
         Language::Sql => sql_spans(text),
         Language::Env => env_spans(text),
+        Language::Makefile => merge_spans(recipe_spans(text), ts_spans(language, text)),
         _ => ts_spans(language, text),
     }
+}
+
+// ---- Makefile ------------------------------------------------------------------
+
+/// The commands under a Makefile's targets, as the shell script they are. What
+/// make puts into them first (`$(CC)`, `$@`) is only a word to the shell; its
+/// own colours go on top.
+fn recipe_spans(text: &str) -> Vec<Span> {
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_make::LANGUAGE.into())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut todo = vec![tree.root_node()];
+    while let Some(node) = todo.pop() {
+        let mut cursor = node.walk();
+        if node.kind() != "shell_text" {
+            todo.extend(node.children(&mut cursor));
+            continue;
+        }
+        let start = node.start_byte();
+        let mut script = text.as_bytes()[node.byte_range()].to_vec();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "escape" {
+                continue; // `$$`, below
+            }
+            script[child.start_byte() - start..child.end_byte() - start].fill(b'x');
+        }
+        // `$$` is how a recipe writes the shell's own `$`.
+        for i in 1..script.len() {
+            if script[i - 1..=i] == *b"$$" {
+                script[i - 1] = b' ';
+            }
+        }
+        let Ok(script) = std::string::String::from_utf8(script) else {
+            continue;
+        };
+        out.extend(
+            ts_spans(Language::Shell, &script)
+                .into_iter()
+                .map(|(s, e, k)| (s + start, e + start, k)),
+        );
+    }
+    out.sort_unstable_by_key(|s| s.0);
+    out
 }
 
 // ---- .env ----------------------------------------------------------------------
@@ -2356,6 +2438,40 @@ mod tests {
             Some(Punctuation)
         );
         assert_eq!(kind_at(Language::Markdown, md, 6, "ls"), Some(Function));
+    }
+
+    #[test]
+    fn makefile_rules_variables_and_recipes() {
+        use HighlightKind::*;
+        const TEXT: &str = "# b\nCC ?= cc\nSRC := $(wildcard *.c)\ninclude a.mk\nall: $(OBJS) main.o\n\t@echo \"hi $@\" # note\n\t$(CC) -o app $^ | grep x\n\tfor f in a; do echo \"$$f\"; done\nifeq ($(OS),Linux)\nF += \u{e6}\nendif\n";
+        let k = |line, needle| kind_at(Language::Makefile, TEXT, line, needle);
+        assert_eq!(k(0, "# b"), Some(Comment));
+        assert_eq!(k(1, "CC"), Some(Property));
+        assert_eq!(k(1, "?="), Some(Operator));
+        assert_eq!(k(1, "cc"), Some(String));
+        assert_eq!(k(2, "wildcard"), Some(Function));
+        assert_eq!(k(3, "include"), Some(Keyword));
+        assert_eq!(k(3, "a.mk"), Some(String));
+        assert_eq!(k(4, "all"), Some(Function));
+        assert_eq!(k(4, "OBJS"), Some(Constant));
+        assert_eq!(k(4, "main.o"), Some(String));
+        // The recipe is shell, with make's own on top.
+        assert_eq!(k(5, "echo"), Some(Function));
+        assert_eq!(k(5, "\"hi"), Some(String));
+        assert_eq!(k(5, "@\""), Some(Constant));
+        assert_eq!(k(5, "# note"), Some(Comment));
+        assert_eq!(k(6, "CC"), Some(Constant));
+        assert_eq!(k(6, "^"), Some(Constant));
+        assert_eq!(k(6, "grep"), Some(Function));
+        assert_eq!(k(7, "for"), Some(Keyword));
+        assert_eq!(k(7, "f\""), Some(Variable));
+        assert_eq!(k(8, "ifeq"), Some(Keyword));
+        let md = "```make\nall: x\n```\n";
+        assert_eq!(kind_at(Language::Markdown, md, 1, "all"), Some(Function));
+        // Half-typed, it may look odd but never break.
+        for (cut, _) in TEXT.char_indices() {
+            highlight_lines(Language::Makefile, &TEXT[..cut]);
+        }
     }
 
     #[test]

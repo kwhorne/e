@@ -35,7 +35,6 @@ pub enum Language {
     Yaml,
     /// `.env` and its variants.
     Env,
-    /// Not coloured: the shell grammar makes a mess of its rules.
     Makefile,
 }
 
@@ -55,7 +54,7 @@ impl Language {
             }
             match name {
                 "Cargo.lock" => return Language::Toml,
-                "Makefile" => return Language::Makefile,
+                "Makefile" | "makefile" | "GNUmakefile" => return Language::Makefile,
                 _ => {}
             }
         }
@@ -87,6 +86,7 @@ impl Language {
             "sql" => Language::Sql,
             "yml" | "yaml" => Language::Yaml,
             "env" => Language::Env,
+            "mk" | "mak" => Language::Makefile,
             _ => Language::PlainText,
         }
     }
@@ -116,7 +116,7 @@ impl Language {
             "markdown" => Language::Markdown,
             "jsonc" | "json5" => Language::Json,
             "xml" | "svg" => Language::Html,
-            "makefile" => Language::Makefile,
+            "make" | "makefile" => Language::Makefile,
             "dotenv" => Language::Env,
             ext => Language::from_path(Path::new(&format!("x.{ext}"))),
         }
@@ -179,10 +179,9 @@ mod tests {
         );
         assert_eq!(Language::from_path(Path::new("a.vue")), Language::Vue);
         assert_eq!(Language::from_path(Path::new("Cargo.lock")), Language::Toml);
-        assert_eq!(
-            Language::from_path(Path::new("Makefile")),
-            Language::Makefile
-        );
+        for make in ["Makefile", "sub/GNUmakefile", "rules.mk"] {
+            assert_eq!(Language::from_path(Path::new(make)), Language::Makefile);
+        }
         for yaml in ["docker-compose.yml", ".github/workflows/ci.yaml"] {
             assert_eq!(Language::from_path(Path::new(yaml)), Language::Yaml);
         }

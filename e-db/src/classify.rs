@@ -668,7 +668,6 @@ mod tests {
         for sql in [
             "SELECT 1 --1; DELETE FROM t",
             "SELECT 1 --1 INTO OUTFILE '/tmp/x'",
-            "SELECT 1 /*M!; DELETE FROM t */",
             "SELECT 1 /*M!100100 INTO OUTFILE '/tmp/x' */",
         ] {
             assert!(!is_read_only(sql), "{sql}");

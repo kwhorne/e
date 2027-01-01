@@ -5456,7 +5456,6 @@ mod tests {
         let hidden = [
             ("E_MYSQL_SCRATCH_PORT", "SELECT 1 --1; DELETE FROM e_hidden"),
             ("E_MARIADB_PORT", "SELECT 1 --1; DELETE FROM e_hidden"),
-            ("E_MARIADB_PORT", "SELECT 1 /*M!; DELETE FROM e_hidden */"),
         ];
         for (port, sql) in hidden {
             let Some(conn) = live("mysql", port, "root") else {
@@ -5472,6 +5471,16 @@ mod tests {
             let left = cell(&conn, "SELECT COUNT(*) FROM e_hidden");
             assert_eq!(left.as_deref(), Some("0"), "{port} runs it: {sql}");
             assert!(is_write_statement(sql), "{port}: {sql}");
+        }
+        // MariaDB's own comments are part of the statement they are in.
+        if let Some(conn) = live("mysql", "E_MARIADB_PORT", "root") {
+            assert_eq!(cell(&conn, "SELECT 1 /*M! + 41 */").as_deref(), Some("42"));
+            let file = format!("/tmp/e-hidden-{}", std::process::id());
+            let sql = format!("SELECT 1 /*M! INTO OUTFILE '{file}' */");
+            query(&conn, &sql, 1).unwrap();
+            let again = query(&conn, &sql, 1).unwrap_err();
+            assert!(again.contains("exists"), "it wrote the file: {again}");
+            assert!(is_write_statement(&sql));
         }
     }
 

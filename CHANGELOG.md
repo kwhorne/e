@@ -10,9 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Writes hidden from the safety checks on MySQL and MariaDB.** `--` without a
-  space after it isn't a comment there, and MariaDB runs what is in `/*M! … */`.
-  `e` took both for comments, so a write after one counted as a read and ran
-  without asking, on production connections too.
+  space after it isn't a comment there, and MariaDB reads what is in
+  `/*M! … */` as part of the statement. `e` took both for comments, so a write
+  there counted as a read and ran without asking, on production connections too.
 - Renaming, going to a definition and completing while the language server is
   still starting use the right column on lines with letters like `ø`, in
   languages whose server counts in bytes (Rust, C).

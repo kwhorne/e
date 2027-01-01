@@ -94,7 +94,7 @@ fn latest_version_via_api() -> Result<String> {
     releases
         .into_iter()
         .next()
-        .map(|r| r.version)
+        .map(|r| r.version().to_string())
         .ok_or_else(|| anyhow!("no releases published"))
 }
 
@@ -244,7 +244,7 @@ fn download_verified(base: &str, asset: &str, dir: &Path) -> Result<PathBuf> {
     let path = dir.join(asset);
     {
         let mut file = std::fs::File::create(&path)?;
-        self_update::Download::from_url(&format!("{base}/{asset}"))
+        self_update::Download::from_url(format!("{base}/{asset}"))
             .download_to(&mut file)
             .with_context(|| format!("downloading {asset}"))?;
     }
@@ -288,45 +288,49 @@ pub fn install(version: &str) -> Result<()> {
 
 /// Replace the running binary with the one in this platform's archive.
 fn install_binary(base: &str, version: &str) -> Result<()> {
-    let target = self_update::get_target();
-    let asset = format!("{REPO_NAME}-{target}.tar.gz");
     let temp = private_temp_dir()?;
-    let dir = temp.path();
-    let result = (|| {
-        let archive = download_verified(base, &asset, dir)?;
-        // The checksum only says the download is what the release page
-        // holds; the signature says e's release workflow made it, as this
-        // version of this target's archive.
-        use std::io::Read;
-        let sig_asset = format!("{asset}.manifest.sig");
-        let mut signature = Vec::new();
-        ureq::get(&format!("{base}/{sig_asset}"))
-            .timeout(HTTP_TIMEOUT)
-            .call()
-            .with_context(|| format!("downloading {sig_asset}"))?
-            .into_reader()
-            .take(1024)
-            .read_to_end(&mut signature)?;
-        let sha256 = sha256_hex(&std::fs::read(&archive)?);
-        verify_release(version, &asset, &sha256, &signature, UPDATE_KEYS)
-            .with_context(|| format!("{asset} isn't signed by e's release key as {version}"))?;
-        self_update::Extract::from_source(&archive)
-            .archive(self_update::ArchiveKind::Tar(Some(
-                self_update::Compression::Gz,
-            )))
-            .extract_file(dir, REPO_NAME)
-            .with_context(|| format!("extracting {REPO_NAME} from {asset}"))?;
-        let new_exe = dir.join(REPO_NAME);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&new_exe, std::fs::Permissions::from_mode(0o755));
-        }
-        self_update::self_replace::self_replace(&new_exe)
-            .context("replacing the running executable")
-    })();
+    let result = fetch_binary(base, version, temp.path()).and_then(|new_exe| {
+        self_replace::self_replace(&new_exe).context("replacing the running executable")
+    });
     let _ = temp.close();
     result
+}
+
+/// Download this platform's archive of `version` into `dir`, check that e's
+/// release workflow made it, and unpack the executable. Returns its path.
+fn fetch_binary(base: &str, version: &str, dir: &Path) -> Result<PathBuf> {
+    let target = self_update::get_target();
+    let asset = format!("{REPO_NAME}-{target}.tar.gz");
+    let archive = download_verified(base, &asset, dir)?;
+    // The checksum only says the download is what the release page
+    // holds; the signature says e's release workflow made it, as this
+    // version of this target's archive.
+    use std::io::Read;
+    let sig_asset = format!("{asset}.manifest.sig");
+    let mut signature = Vec::new();
+    ureq::get(&format!("{base}/{sig_asset}"))
+        .timeout(HTTP_TIMEOUT)
+        .call()
+        .with_context(|| format!("downloading {sig_asset}"))?
+        .into_reader()
+        .take(1024)
+        .read_to_end(&mut signature)?;
+    let sha256 = sha256_hex(&std::fs::read(&archive)?);
+    verify_release(version, &asset, &sha256, &signature, UPDATE_KEYS)
+        .with_context(|| format!("{asset} isn't signed by e's release key as {version}"))?;
+    self_update::Extract::from_source(&archive)
+        .archive(self_update::ArchiveKind::Tar(Some(
+            self_update::Compression::Gz,
+        )))
+        .extract_file(dir, REPO_NAME)
+        .with_context(|| format!("extracting {REPO_NAME} from {asset}"))?;
+    let new_exe = dir.join(REPO_NAME);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&new_exe, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(new_exe)
 }
 
 /// A new folder under the temp dir, randomly named and created only if no
@@ -663,6 +667,24 @@ mod tests {
     }
 
     /// Against github.com — run explicitly with `--ignored`.
+    #[test]
+    #[ignore]
+    fn live_latest_release_downloads_verifies_and_unpacks() {
+        let version = latest_version_via_redirect().unwrap();
+        assert_eq!(latest_version_via_api().unwrap(), version);
+        let base = format!("{}/releases/download/v{version}", repo_url());
+        let temp = private_temp_dir().unwrap();
+        let exe = fetch_binary(&base, &version, temp.path()).unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            format!("e {version}")
+        );
+    }
+
     #[test]
     #[ignore]
     fn live_latest_version_comes_from_the_redirect() {

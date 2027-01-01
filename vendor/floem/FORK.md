@@ -127,3 +127,6 @@ local changes forward. Record any local patches in this file as they land:
   ⌘X and ⌘A did nothing in a `Label`, `RichText` or text input. The character
   is compared lowercased, and the physical `KeyA`/`KeyC`/`KeyX`/`KeyV` is the
   fallback.
+- **`src/lib.rs`: an `eprintln!` of our own.** std's panics when stderr can't be
+  written, which in a window callback aborts the editor. This one ignores it; it
+  shadows std's for the whole crate.

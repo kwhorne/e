@@ -17,6 +17,15 @@
 //! `initialize` → wait for the `initialized` event → `setBreakpoints` /
 //! `setExceptionBreakpoints` → `configurationDone` → `launch`/`attach`.
 
+/// `eprintln!` that ignores a stderr it can't write to, where std's panics and
+/// so aborts the editor. See the one in `e-app`.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};

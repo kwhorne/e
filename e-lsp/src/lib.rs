@@ -27,6 +27,15 @@
 //! The mirror also pays for itself on every keystroke: when the server supports
 //! incremental sync, `didChange` carries only the bytes that changed.
 
+/// `eprintln!` that ignores a stderr it can't write to, where std's panics and
+/// so aborts the editor. See the one in `e-app`.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};

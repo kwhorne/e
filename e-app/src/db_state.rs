@@ -156,7 +156,7 @@ impl AppState {
             q.push(e_db::SavedQuery { name, sql });
             q.sort_by(|a, b| a.name.cmp(&b.name));
         });
-        let _ = e_db::save_queries(&self.root.get_untracked(), &self.db.queries.get_untracked());
+        self.db_persist_queries();
         self.db.query_name.set(String::new());
         self.db.saving_query.set(false);
     }
@@ -245,7 +245,7 @@ impl AppState {
     #[allow(dead_code)]
     pub fn db_delete_query(&self, name: String) {
         self.db.queries.update(|q| q.retain(|x| x.name != name));
-        let _ = e_db::save_queries(&self.root.get_untracked(), &self.db.queries.get_untracked());
+        self.db_persist_queries();
     }
 
     fn db_persist(&self) {
@@ -254,7 +254,16 @@ impl AppState {
             .db
             .conns
             .with_untracked(|c| c.iter().map(|e| e.config.clone()).collect());
-        let _ = e_db::save_connections(&root, &configs);
+        if let Err(e) = e_db::save_connections(&root, &configs) {
+            Self::notify(&format!("The connections weren't saved: {e}"));
+        }
+    }
+
+    fn db_persist_queries(&self) {
+        let root = self.root.get_untracked();
+        if let Err(e) = e_db::save_queries(&root, &self.db.queries.get_untracked()) {
+            Self::notify(&format!("The queries weren't saved: {e}"));
+        }
     }
 
     /// Add the connection inferred from the project's `.env`.

@@ -37,7 +37,7 @@ Once installed, `e` keeps itself up to date — see [Updating](updating.md).
 
 ### Requirements
 
-- [Rust](https://rustup.rs) 1.87 or newer
+- [Rust](https://rustup.rs) 1.89 or newer
 - A C toolchain (for tree-sitter grammars)
 - Optional: language servers on your `PATH` (see [Languages & LSP](languages-and-lsp.md))
 

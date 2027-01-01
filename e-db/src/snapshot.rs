@@ -377,7 +377,7 @@ pub fn restore_snapshot(config: &DbConfig, snapshot: &Path) -> Result<(), String
             }
             let mut c = rusqlite::Connection::open(&config.path).map_err(|e| e.to_string())?;
             c.restore(
-                rusqlite::DatabaseName::Main,
+                rusqlite::MAIN_DB,
                 snapshot,
                 None::<fn(rusqlite::backup::Progress)>,
             )

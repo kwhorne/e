@@ -124,14 +124,74 @@ fn config_path() -> Option<PathBuf> {
     )
 }
 
+/// The settings, or none at all when the file can't be read: for looking
+/// something up. Never write what this returns back; see [`update`].
 pub(crate) fn read() -> Value {
     config_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str(&t).ok())
+        .and_then(|p| read_file(&p).ok())
         .unwrap_or_else(|| json!({}))
 }
 
+/// The JSON object in the settings file at `path`, an empty one when there is
+/// no file yet, and what is wrong when there is one that can't be read as such.
+fn read_file(path: &Path) -> Result<Value, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str(&text) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        Ok(_) => Err("it should be one { … } object".to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Change the settings file at `path`, keeping everything else in it. People
+/// edit it by hand, so a slip there must cost them nothing: a file that can't
+/// be read is left as it is, and the change isn't saved.
+fn update_file(path: &Path, change: impl FnOnce(&mut Value)) -> Result<(), String> {
+    let mut v = read_file(path)?;
+    change(&mut v);
+    let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    e_core::buffer::write(path, &text).map_err(|e| format!("{e:#}"))
+}
+
+/// [`update_file`] on `config.json`, telling the user when it didn't work.
+fn update(change: impl FnOnce(&mut Value)) {
+    let Some(path) = config_path() else {
+        return;
+    };
+    if let Err(problem) = update_file(&path, change) {
+        report(&problem);
+    }
+}
+
+/// Say what is wrong with `config.json`. Opening a project saves several
+/// things in a row, so the same problem is told once in a while, not each time.
+fn report(problem: &str) {
+    use std::time::{Duration, Instant};
+    static LAST: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((told, at)) = &*last {
+        if told == problem && at.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+    }
+    *last = Some((problem.to_string(), Instant::now()));
+    crate::state::AppState::notify(&format!(
+        "Settings can't be read or saved: config.json: {problem}. \
+         Your file is left as it is; fix it and restart e."
+    ));
+}
+
 pub fn load_settings() -> Settings {
+    if let Some(Err(problem)) = config_path().map(|p| read_file(&p)) {
+        report(&problem);
+    }
     let v = read();
     let d = Settings::default();
     let bool_of = |k: &str, def: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(def);
@@ -311,28 +371,20 @@ pub fn load_default_agent() -> String {
 
 /// Persist the chosen default agent into `config.json`.
 pub fn save_default_agent(id: &str) {
-    let Some(path) = config_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut value = read();
-    if !value.get("agents").map(|a| a.is_object()).unwrap_or(false) {
-        value["agents"] = json!({});
-    }
-    value["agents"]["default"] = json!(id);
-    // Seed the list with the built-ins on first write so users can edit it.
-    if value["agents"].get("list").is_none() {
-        let list: Vec<Value> = default_agents()
-            .into_iter()
-            .map(|a| json!({ "id": a.id, "name": a.name, "command": a.command, "cwd": a.cwd }))
-            .collect();
-        value["agents"]["list"] = json!(list);
-    }
-    if let Ok(text) = serde_json::to_string_pretty(&value) {
-        let _ = std::fs::write(path, text);
-    }
+    update(|value| {
+        if !value.get("agents").map(|a| a.is_object()).unwrap_or(false) {
+            value["agents"] = json!({});
+        }
+        value["agents"]["default"] = json!(id);
+        // Seed the list with the built-ins on first write so users can edit it.
+        if value["agents"].get("list").is_none() {
+            let list: Vec<Value> = default_agents()
+                .into_iter()
+                .map(|a| json!({ "id": a.id, "name": a.name, "command": a.command, "cwd": a.cwd }))
+                .collect();
+            value["agents"]["list"] = json!(list);
+        }
+    });
 }
 
 /// Path to the global settings file (`~/.config/e/config.json`).
@@ -363,20 +415,7 @@ pub fn history_db_path() -> Option<String> {
 
 /// Merge a single key/value into `config.json`, preserving everything else.
 pub fn set_value(key: &str, value: Value) {
-    let Some(path) = config_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut v = read();
-    if !v.is_object() {
-        v = json!({});
-    }
-    v[key] = value;
-    if let Ok(text) = serde_json::to_string_pretty(&v) {
-        let _ = std::fs::write(path, text);
-    }
+    update(|v| v[key] = value);
 }
 
 pub fn set_bool(key: &str, b: bool) {
@@ -487,4 +526,36 @@ pub fn load_user_snippets() -> std::collections::HashMap<String, Vec<(String, St
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_settings_file_with_a_slip_in_it_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("e-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let set = |key: &str| update_file(&path, |v| v[key] = json!(true));
+
+        // No file yet, or an empty one: begin it.
+        set("autosave").unwrap();
+        std::fs::write(&path, "\n").unwrap();
+        set("autosave").unwrap();
+        // The rest of a file that can be read stays.
+        set("laravel").unwrap();
+        assert_eq!(
+            read_file(&path).unwrap(),
+            json!({"autosave": true, "laravel": true})
+        );
+
+        // A comma too many, half a file, and something else altogether.
+        for broken in ["{\"theme\": \"nord\",}", "{\"theme\": ", "[1, 2]"] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(set("autosave").is_err(), "{broken}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

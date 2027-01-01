@@ -6,6 +6,7 @@ license      = { workspace = true }
 rust-version = { workspace = true }
 
 [dependencies]
+e-core     = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }
 # Everything in `mysql`'s default feature set except `derive`, which pulls in
@@ -25,7 +26,7 @@ mysql = { version = "25", default-features = false, features = [
     "buffer-pool",
 ] }
 postgres   = "0.19"
-rusqlite   = { version = "0.32", features = ["bundled", "backup"] }
+rusqlite   = { version = "0.44", features = ["bundled", "backup"] }
 # TLS for PostgreSQL and ClickHouse through the same native stack MySQL uses
 # (the Security framework on macOS, OpenSSL on Linux).
 native-tls          = "0.2"

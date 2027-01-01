@@ -216,7 +216,34 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 /// a rename would split it from its other names. Where the directory refuses the
 /// temporary file, it falls back to an ordinary in-place write.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_staged(path, bytes, false)
+}
+
+/// [`write_atomic`] for a file that holds secrets: its owner alone can read
+/// it, from the first byte on and whatever mode it had before.
+pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_staged(path, bytes, true)
+}
+
+fn write_staged(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write;
+
+    // The plain write, where no temporary file can stand in.
+    let in_place = |target: &Path| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(0o600);
+            // The mode is for a file this creates; one that exists keeps its
+            // own, so it is changed before anything goes in.
+            if target.exists() {
+                std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        options.open(target)?.write_all(bytes)
+    };
 
     let target = match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
@@ -229,11 +256,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         use std::os::unix::fs::MetadataExt;
         if existing.as_ref().is_some_and(|m| m.nlink() > 1) {
-            return std::fs::write(&target, bytes);
+            return in_place(&target);
         }
     }
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
-        return std::fs::write(&target, bytes);
+        return in_place(&target);
     };
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -243,13 +270,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id()
     ));
     let staged = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        if let Some(m) = &existing {
+        if let (Some(m), false) = (&existing, private) {
             std::fs::set_permissions(&tmp, m.permissions())?;
         }
         std::fs::rename(&tmp, &target)
@@ -272,7 +303,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             if e.raw_os_error() == Some(28) {
                 return Err(e);
             }
-            std::fs::write(&target, bytes)
+            in_place(&target)
         }
     }
 }
@@ -286,6 +317,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("private");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let path = dir.join("secrets.json");
+        write_atomic_private(&path, b"one").unwrap();
+        assert_eq!(mode(&path), 0o600, "a new file");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_private(&path, b"two").unwrap();
+        assert_eq!(mode(&path), 0o600, "one that was open to others");
+
+        // Two names for one file: written in place, and tightened there too.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::hard_link(&path, dir.join("other")).unwrap();
+        write_atomic_private(&path, b"three").unwrap();
+        assert_eq!(mode(&path), 0o600, "one with several names");
+        assert_eq!(std::fs::read(dir.join("other")).unwrap(), b"three");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

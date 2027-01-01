@@ -5,6 +5,15 @@
 //! Kept apart from the editor so it builds and tests without the GUI stack,
 //! and runs against real projects in the corpus job.
 
+/// `eprintln!` that ignores a stderr it can't write to, where std's panics and
+/// so aborts the editor. See the one in `e-app`.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 pub mod artisan;
 pub mod authz;
 pub mod blade_vars;

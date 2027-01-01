@@ -176,6 +176,15 @@
 //!
 //! For additional information about animation, [see here](crate::animate::Animation).
 
+/// `eprintln!` that ignores a stderr it can't write to, where std's panics and
+/// so aborts the editor. See the one in `e-app`.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 pub mod action;
 pub mod animate;
 mod app;

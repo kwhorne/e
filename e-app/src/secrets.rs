@@ -333,7 +333,15 @@ fn file_read(path: &Path) -> BTreeMap<String, String> {
 
 /// Put `key` under `slot` in the file at `path`, or remove it with `None`.
 fn file_set(path: &Path, slot: &str, key: Option<&str>) -> Result<(), String> {
-    let mut all = file_read(path);
+    // One slot changes; the file may hold others. If it can't be read, they
+    // would be lost by writing it.
+    let mut all = match std::fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => BTreeMap::new(),
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("{} isn't valid: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     match key {
         Some(k) => {
             all.insert(slot.to_string(), k.to_string());
@@ -350,13 +358,7 @@ fn file_write(path: &Path, all: &BTreeMap<String, String>) -> Result<(), String>
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_string_pretty(all).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    e_core::buffer::write_atomic_private(path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -400,6 +402,12 @@ mod tests {
         all.remove(&Provider::OpenAi.slot());
         file_write(&path, &all).unwrap();
         assert!(file_read(&path).is_empty());
+
+        // A file that can't be read keeps the keys it holds.
+        let broken = "{\"openai\": \"sk-kept\",}";
+        std::fs::write(&path, broken).unwrap();
+        assert!(file_set(&path, "gemini", Some("sk-new")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

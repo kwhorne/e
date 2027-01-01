@@ -4,6 +4,18 @@
 //! buffer), edit it, and save with Cmd/Ctrl+S. A status bar shows the file
 //! name, language and dirty state. Everything else grows from here.
 
+/// `eprintln!`, except that it can't take the editor down. The one in std
+/// panics when stderr can't be written (the terminal or pipe behind it is
+/// gone, the disk under the log is full), and a panic inside a window callback
+/// aborts the process. Defined ahead of the modules, so it is the one they all
+/// get.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod about;
 mod agent_acp;
 mod agent_diff;

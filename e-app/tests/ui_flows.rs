@@ -39,6 +39,11 @@ impl App {
 
     /// [`App::launch`], with `env` set for `e`.
     fn launch_env(config: Value, env: &[(&str, &str)]) -> App {
+        Self::launch_text(&config.to_string(), env)
+    }
+
+    /// [`App::launch_env`], with `config` as the settings file has it.
+    fn launch_text(config: &str, env: &[(&str, &str)]) -> App {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
         // Short: the socket's path has to fit a Unix socket address.
@@ -49,7 +54,7 @@ impl App {
         ));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join(".config/e")).unwrap();
-        std::fs::write(home.join(".config/e/config.json"), config.to_string()).unwrap();
+        std::fs::write(home.join(".config/e/config.json"), config).unwrap();
         let project = home.join("shop");
         fixture(&project);
         let project = project.canonicalize().unwrap();
@@ -1165,6 +1170,26 @@ fn a_message_shows_in_the_window_counts_repeats_and_goes() {
     let s = app.wait_for("the message", |s| !ours(s).is_empty());
     assert_eq!(ours(&s), [json!({"text": "Tests passed", "count": 2})]);
     app.wait_for("the message to go by itself", |s| ours(s).is_empty());
+}
+
+#[test]
+#[ignore = "opens a window; run with --ignored"]
+fn a_slip_in_the_settings_is_told_and_costs_nothing() {
+    // A comma too many. Opening the project saves it as the last one, which
+    // must not put a fresh file over the user's.
+    let slip = "{\n  \"theme\": \"nord\",\n  \"snippets\": {},\n}\n";
+    let app = App::launch_text(slip, &[]);
+    app.wait_for("the message", |s| {
+        s["toasts"].as_array().into_iter().flatten().any(|t| {
+            t["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("config.json") && t.contains("line 4"))
+        })
+    });
+    app.command("theme");
+    std::thread::sleep(Duration::from_millis(300));
+    let kept = std::fs::read_to_string(app.home.join(".config/e/config.json")).unwrap();
+    assert_eq!(kept, slip);
 }
 
 #[test]

@@ -5,6 +5,15 @@
 //! [`DbConfig`], opened into a live [`Conn`], and queried into a [`QueryResult`]
 //! whose cells are all stringified for display in a grid.
 
+/// `eprintln!` that ignores a stderr it can't write to, where std's panics and
+/// so aborts the editor. See the one in `e-app`.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod affected;
 mod classify;
 pub mod history;
@@ -3526,10 +3535,27 @@ fn read_store() -> serde_json::Value {
     // next save, which might never come if the user never edits a connection —
     // so tighten the mode the moment we touch the file, not just when we write it.
     tighten_permissions(&path);
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({}))
+    read_json(&path).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+/// The JSON object in the file at `path`; an empty one when there is no file
+/// yet. An error when there is a file that can't be read as one: it may hold
+/// every other project's entries, so whoever means to write it back must stop
+/// rather than start over from nothing.
+fn read_json(path: &Path) -> Result<serde_json::Value, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    match serde_json::from_str(&text) {
+        Ok(v @ serde_json::Value::Object(_)) => Ok(v),
+        Ok(_) => Err(format!("{} isn't a JSON object", path.display())),
+        Err(e) => Err(format!("{} isn't valid JSON: {e}", path.display())),
+    }
 }
 
 /// Drop a file's mode to 0600 if it is looser. No-op when it doesn't exist.
@@ -3577,9 +3603,14 @@ pub fn load_connections(project: &Path) -> Vec<DbConfig> {
 /// Secrets go to the OS credential store and are blanked before the list is
 /// serialised. If the store can't be reached they stay in the file — which is
 /// written 0600 regardless, so it is never readable by other users.
+///
+/// Nothing is changed, in the file or the credential store, when the file is
+/// there but can't be read: see [`read_json`].
 pub fn save_connections(project: &Path, conns: &[DbConfig]) -> Result<(), String> {
     let key = project.to_string_lossy().into_owned();
-    let previous_ids: Vec<String> = read_store()
+    let path = store_path().ok_or("no HOME")?;
+    let mut store = read_json(&path)?;
+    let previous_ids: Vec<String> = store
         .get(&key)
         .and_then(|v| serde_json::from_value::<Vec<DbConfig>>(v.clone()).ok())
         .unwrap_or_default()
@@ -3626,13 +3657,11 @@ pub fn save_connections(project: &Path, conns: &[DbConfig]) -> Result<(), String
         }
     }
 
-    let mut store = read_store();
     let obj = store.as_object_mut().ok_or("invalid store")?;
     obj.insert(
         key,
         serde_json::to_value(&on_disk).map_err(|e| e.to_string())?,
     );
-    let path = store_path().ok_or("no HOME")?;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -3644,28 +3673,9 @@ pub fn save_connections(project: &Path, conns: &[DbConfig]) -> Result<(), String
 
 /// Write a file readable only by its owner, tightening an existing file's mode
 /// too — a `databases.json` created before this was enforced is still out there
-/// at 0644.
+/// at 0644. The old contents stay until the new are safely on disk.
 fn write_private(path: &Path, contents: &str) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| e.to_string())?;
-        // `.mode()` only applies when creating, so fix up a pre-existing file.
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        file.write_all(contents.as_bytes())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, contents).map_err(|e| e.to_string())
-    }
+    e_core::buffer::write_atomic_private(path, contents.as_bytes()).map_err(|e| e.to_string())
 }
 
 // ── saved queries (per project, in ~/.config/e/queries.json) ───
@@ -3682,8 +3692,7 @@ fn queries_path() -> Option<PathBuf> {
 
 fn read_queries_store() -> serde_json::Value {
     queries_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str(&t).ok())
+        .and_then(|p| read_json(&p).ok())
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
@@ -3704,19 +3713,21 @@ pub fn load_queries(project: &Path) -> Vec<SavedQuery> {
 
 /// Persist the saved queries for a project.
 pub fn save_queries(project: &Path, queries: &[SavedQuery]) -> Result<(), String> {
-    let mut store = read_queries_store();
+    let path = queries_path().ok_or("no HOME")?;
+    let mut store = read_json(&path)?;
     let obj = store.as_object_mut().ok_or("invalid store")?;
     obj.insert(
         project.to_string_lossy().into_owned(),
         serde_json::to_value(queries).map_err(|e| e.to_string())?,
     );
-    let path = queries_path().ok_or("no HOME")?;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(
+    e_core::buffer::write_atomic(
         &path,
-        serde_json::to_string_pretty(&store).map_err(|e| e.to_string())?,
+        serde_json::to_string_pretty(&store)
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
     )
     .map_err(|e| e.to_string())
 }
@@ -4847,6 +4858,36 @@ mod tests {
 
         let mode = std::fs::metadata(&store).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_left_alone() {
+        let home = fake_home("broken");
+        let e = home.dir.join(".config").join("e");
+        // Another project's entry, and a comma too many.
+        let broken = "{\n  \"/tmp/other\": [],\n}\n";
+        for file in ["databases.json", "queries.json"] {
+            std::fs::write(e.join(file), broken).unwrap();
+        }
+        let project = PathBuf::from("/tmp/some-project");
+
+        assert!(load_connections(&project).is_empty());
+        let err = save_connections(&project, &[]).unwrap_err();
+        assert!(err.contains("databases.json"), "{err}");
+        assert!(load_queries(&project).is_empty());
+        let err = save_queries(&project, &[SavedQuery::default()]).unwrap_err();
+        assert!(err.contains("queries.json"), "{err}");
+
+        for file in ["databases.json", "queries.json"] {
+            assert_eq!(std::fs::read_to_string(e.join(file)).unwrap(), broken);
+        }
+
+        // No file yet, or an empty one, is a store to begin.
+        std::fs::remove_file(e.join("databases.json")).unwrap();
+        std::fs::write(e.join("queries.json"), "").unwrap();
+        save_connections(&project, &[]).unwrap();
+        save_queries(&project, &[SavedQuery::default()]).unwrap();
+        assert_eq!(load_queries(&project).len(), 1);
     }
 
     #[test]

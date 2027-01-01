@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A slip in `config.json` no longer costs you your settings.** With a comma
+  too many in the file, e took it for empty, and the next setting it saved
+  (opening a project was enough) replaced everything in it. The file is now left
+  as it is, and a message says which line is wrong. The same goes for saved
+  database connections, queries and API keys, and all of them are written so
+  that a crash or a full disk midway leaves the old file.
+- **e no longer crashes when it can't write its log**, as when the terminal it
+  was started from with `--foreground` is gone.
+
 ### Security
 
 - Dependencies updated, SQLite and the updater's download library to new major

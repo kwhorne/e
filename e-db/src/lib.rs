@@ -5447,6 +5447,34 @@ mod tests {
         assert!(hits.is_empty());
     }
 
+    /// `--ignored`, with `E_MYSQL_SCRATCH_PORT` or `E_MARIADB_PORT` (root,
+    /// `E_DB_PASSWORD`, a scratch database `E_DB_NAME`): what the server runs
+    /// of a comment is asked for like any other write.
+    #[test]
+    #[ignore]
+    fn a_write_in_a_comment_that_runs_is_a_write() {
+        let hidden = [
+            ("E_MYSQL_SCRATCH_PORT", "SELECT 1 --1; DELETE FROM e_hidden"),
+            ("E_MARIADB_PORT", "SELECT 1 --1; DELETE FROM e_hidden"),
+            ("E_MARIADB_PORT", "SELECT 1 /*M!; DELETE FROM e_hidden */"),
+        ];
+        for (port, sql) in hidden {
+            let Some(conn) = live("mysql", port, "root") else {
+                continue;
+            };
+            for setup in [
+                "CREATE TABLE IF NOT EXISTS e_hidden (n INT)",
+                "INSERT INTO e_hidden VALUES (1)",
+            ] {
+                query(&conn, setup, 1).unwrap();
+            }
+            let _ = query(&conn, sql, 10);
+            let left = cell(&conn, "SELECT COUNT(*) FROM e_hidden");
+            assert_eq!(left.as_deref(), Some("0"), "{port} runs it: {sql}");
+            assert!(is_write_statement(sql), "{port}: {sql}");
+        }
+    }
+
     /// `--ignored`, with `E_PG_PORT` (postgres, `E_DB_PASSWORD`): a Submit
     /// leaves the console's transaction alone, and a write still waiting
     /// when Cancel comes isn't run.

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.45.1] - 2027-01-01
+
 ### Fixed
 
 - The agent socket's `key` and `click` answer once the window has handled them,
@@ -3400,7 +3402,8 @@ PRD, phases 1–5. The Database panel (⌘3) is now a complete daily driver.
 - Light/dark themes (`F8`), auto-save, format & trim on save.
 - Session persistence per workspace and a workspace-wide problems panel.
 
-[Unreleased]: https://github.com/kwhorne/e/compare/v0.45.0...HEAD
+[Unreleased]: https://github.com/kwhorne/e/compare/v0.45.1...HEAD
+[0.45.1]: https://github.com/kwhorne/e/compare/v0.45.0...v0.45.1
 [0.45.0]: https://github.com/kwhorne/e/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/kwhorne/e/compare/v0.43.0...v0.44.0
 [0.43.0]: https://github.com/kwhorne/e/compare/v0.42.1...v0.43.0

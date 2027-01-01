@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+**Files that could be lost**
+
+- Renaming or duplicating a file, or moving a class, never lands on a file that
+  is already there, and open tabs follow the file. Changing only the case of a
+  class's name no longer deletes it on macOS.
+- Deleting a link moves the link to the Trash, not what it points at
+  (Laravel's `public/storage`).
+- **Revert** in the session review asks first. A file that wasn't there before
+  goes to the Trash instead of being deleted.
+- Discarding or staging `[id].vue` touches that file only. Git read the name as
+  a pattern, and took `i.vue` and `d.vue` with it.
+- No checkpoint is made in the middle of a merge, where reverting to it threw
+  the merge away.
+- Unsaved text of a file that has been deleted comes back in its own tab after
+  a restart. It could end up in another untitled tab, or nowhere.
+- Replacing in files changes each file once when one workspace folder lies
+  inside another.
+- Renaming a Livewire property keeps unsaved changes in the open view.
+
+**Editing**
+
+- Moving or duplicating the last line of a file without a final newline keeps
+  the lines apart. With several carets, **Delete Line** and **⌘/** act on the
+  lines with a caret, not on those between them.
+- **Accept Current** leaves out the common ancestor of a diff3 conflict.
+- A file with a UTF-8 mark and other bytes in it keeps those bytes when saved,
+  and a mark no longer shows line 1 as changed.
+- A rename, a quick fix or an agent's edit is refused when the text has changed
+  since it was made, rather than landing in the wrong place.
+- The import added with a completion lands right when it is below the caret.
+
+**Database**
+
+- **A console run is one connection**, so `BEGIN … ROLLBACK` does what it says on
+  MySQL and SQLite: each statement used to be committed by itself. A transaction
+  left open at the end is rolled back, and `e` says so.
+- A run stops at the first statement that fails. `CREATE TRIGGER` and
+  `CREATE PROCEDURE` with a `BEGIN … END` body run as one statement.
+- Explaining several statements at once is refused: the second one was run, on
+  read-only connections too.
+- On PostgreSQL, **Submit** no longer commits a transaction left open in the
+  console, and a statement still waiting when you press Cancel isn't run.
+- `INSERT … RETURNING`, `VALUES` and `CALL` show the rows they return.
+- CSV files in Windows-1252 and values like `5" pipe` import right. Binary values
+  too long to show are no longer exported as `INSERT`s with a placeholder.
+- Searching all data and the history finds `%`, `_` and `\` as written. Filters
+  work on binary keys. Two connections through different SSH hosts are no longer
+  taken for one.
+
+**Agents and the terminal**
+
+- A second proposed edit or query waits for the first. It used to take its place
+  on the card while the first one's changes were still shown.
+- A new session stops the old one, and the next prompt goes to the new one. An
+  agent that isn't installed or stops says so, and switching agents ends the old
+  one with everything it started.
+- An agent waits for your answer however long it takes. After five minutes it was
+  told that nothing happened, and could ask for the same command again.
+- A large paste, or a program that doesn't read its input, no longer makes the
+  window hang.
+- A language server or debugger keeps going after a line that isn't UTF-8.
+
 ## [0.45.1] - 2027-01-01
 
 ### Fixed

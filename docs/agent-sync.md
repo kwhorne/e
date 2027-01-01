@@ -299,6 +299,10 @@ in Settings → Agents (`"ask_before_agent_commands": false`).
 
 ## Proposing edits (reviewed)
 
+Proposals are shown one at a time, and the reply comes when you've answered. If
+the file has changed since the proposal was made, nothing is written and the
+reply is `{"ok":false,"error":"the file has changed since; …"}`.
+
 Instead of writing files blindly, an agent can propose a new version and let you
 review it hunk-by-hunk. The path may be relative to the project; a path outside
 the workspace (by `..`, an absolute path or a symlink) is refused:

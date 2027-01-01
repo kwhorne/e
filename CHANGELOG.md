@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Deprecated
+
+- **This is the last version for Intel Macs.** Later ones are for Apple Silicon.
+  On an Intel Mac, e says so when a newer version is out instead of installing
+  one that can't start.
+
 ### Fixed
 
 - **A slip in `config.json` no longer costs you your settings.** With a comma

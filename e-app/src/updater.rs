@@ -149,6 +149,7 @@ pub fn check() -> Result<Option<UpdateInfo>> {
         Err(first) => latest_version_via_api().map_err(|second| check_failure(first, second))?,
     };
     if self_update::version::bump_is_greater(current_version(), &latest).unwrap_or(false) {
+        runs_here(&latest, on_intel_mac())?;
         let notes = release_notes(&latest)
             .unwrap_or_else(|| format!("See {}/releases/tag/v{latest}", repo_url()));
         Ok(Some(UpdateInfo {
@@ -229,6 +230,41 @@ fn verify_release(
     )
 }
 
+/// Refuse `version` on an Intel Mac: releases after this one are built for
+/// Apple Silicon alone, and installing one would leave an app that can't start.
+fn runs_here(version: &str, intel_mac: bool) -> Result<()> {
+    if intel_mac {
+        bail!(
+            "e {version} is out, but it needs a Mac with Apple Silicon. \
+             This is the last version for Intel Macs, and it keeps working"
+        )
+    }
+    Ok(())
+}
+
+/// Whether this Mac has an Intel processor — not merely whether this build is
+/// for one, which Rosetta runs on Apple Silicon too.
+fn on_intel_mac() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        let mut translated: libc::c_int = 0;
+        let mut size = std::mem::size_of_val(&translated);
+        // Fails where there is no such thing as Rosetta: an Intel Mac.
+        let asked = unsafe {
+            libc::sysctlbyname(
+                c"sysctl.proc_translated".as_ptr(),
+                (&raw mut translated).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        asked != 0 || translated == 0
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    false
+}
+
 /// Refuse to install `version` unless it is newer than the running build.
 fn require_newer(current: &str, version: &str) -> Result<()> {
     if self_update::version::bump_is_greater(current, version).unwrap_or(false) {
@@ -278,6 +314,7 @@ pub fn running_bundle() -> Option<PathBuf> {
 /// succeeds the app must be restarted to load the new version.
 pub fn install(version: &str) -> Result<()> {
     require_newer(current_version(), version)?;
+    runs_here(version, on_intel_mac())?;
     let base = format!("{}/releases/download/v{version}", repo_url());
     #[cfg(target_os = "macos")]
     if let Some(bundle) = running_bundle() {
@@ -705,6 +742,22 @@ mod tests {
         );
         assert_eq!(plist_string(plist, "Other"), Some("x"));
         assert_eq!(plist_string(plist, "Missing"), None);
+    }
+
+    #[test]
+    fn an_intel_mac_is_told_rather_than_updated() {
+        assert!(runs_here("9.9.9", false).is_ok());
+        let said = runs_here("9.9.9", true).unwrap_err().to_string();
+        assert!(said.contains("Apple Silicon"), "{said}");
+    }
+
+    /// With `--target x86_64-apple-darwin` on Apple Silicon: the Intel build,
+    /// run by Rosetta.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "true only on Apple Silicon"]
+    fn an_intel_build_under_rosetta_is_not_an_intel_mac() {
+        assert!(!on_intel_mac());
     }
 
     #[cfg(target_os = "macos")]

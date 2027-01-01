@@ -5366,7 +5366,7 @@ mod tests {
             query(&conn, sql, 1).unwrap();
         }
         for needle in [r"app\models", "50%", "a_b"] {
-            let hits = search_all(&conn, "sqlite", needle, 10, &|| false).unwrap();
+            let hits = search_all(&conn, "sqlite", needle, 10, || false).unwrap();
             assert_eq!(
                 hits.iter().map(|(_, r)| r.rows.len()).sum::<usize>(),
                 1,
@@ -5443,7 +5443,7 @@ mod tests {
         assert_eq!(cell(&conn, "SELECT n FROM e_script").as_deref(), Some("3"));
         assert!(explain(&conn, "SELECT 1; DELETE FROM e_script").is_err());
         query(&conn, r"INSERT INTO e_script VALUES (1)", 1).unwrap();
-        let hits = search_all(&conn, "mysql", r"nope\%", 10, &|| false).unwrap();
+        let hits = search_all(&conn, "mysql", r"nope\%", 10, || false).unwrap();
         assert!(hits.is_empty());
     }
 

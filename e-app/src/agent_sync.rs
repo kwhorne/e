@@ -419,6 +419,7 @@ pub fn start(_state: AppState) {}
 
 /// How long to wait for the answer to `method`: without end for what the user
 /// has to allow first.
+#[cfg(unix)]
 fn patience(method: &str) -> Option<Duration> {
     let asks = matches!(method, "propose_edit" | "db_query" | "run" | "tinker");
     (!asks).then_some(Duration::from_secs(300))

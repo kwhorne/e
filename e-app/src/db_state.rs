@@ -24,6 +24,9 @@ pub(crate) const DB_PAGE: usize = 200;
 /// Result of connecting: the live connection plus its table and view names.
 type ConnectResult = Result<(Arc<e_db::Conn>, Vec<String>, Vec<String>), String>;
 
+/// Each statement of a console run with what came of it.
+type ConsoleResults = Vec<(String, Result<e_db::QueryResult, String>)>;
+
 /// What to say of how a console run ended, beyond its results.
 fn script_end_notice(end: e_db::ScriptEnd) -> Option<String> {
     let mut parts = Vec::new();
@@ -1945,10 +1948,7 @@ impl AppState {
         let key = entry.key();
         let send = create_ext_action(self.cx, {
             let state = *self;
-            move |(results, end): (
-                Vec<(String, Result<e_db::QueryResult, String>)>,
-                e_db::ScriptEnd,
-            )| {
+            move |(results, end): (ConsoleResults, e_db::ScriptEnd)| {
                 // Discard if cancelled or superseded by a newer run.
                 if state.db.run_gen.get_untracked() != gen {
                     return;

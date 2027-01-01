@@ -32,6 +32,9 @@ pub enum Language {
     Vue,
     Svelte,
     Sql,
+    Yaml,
+    /// `.env` and its variants.
+    Env,
 }
 
 impl Language {
@@ -42,6 +45,11 @@ impl Language {
             // Laravel Blade / Livewire templates: `*.blade.php`.
             if lower.ends_with(".blade.php") {
                 return Language::Blade;
+            }
+            // `.env`, `.env.example`, `.env.testing`: what follows is a stage,
+            // not a file type. (`.envrc` is a shell script.)
+            if lower == ".env" || lower.starts_with(".env.") {
+                return Language::Env;
             }
             match name {
                 "Cargo.lock" => return Language::Toml,
@@ -75,6 +83,8 @@ impl Language {
             "vue" => Language::Vue,
             "svelte" => Language::Svelte,
             "sql" => Language::Sql,
+            "yml" | "yaml" => Language::Yaml,
+            "env" => Language::Env,
             _ => Language::PlainText,
         }
     }
@@ -103,6 +113,7 @@ impl Language {
             "jsonc" | "json5" => Language::Json,
             "xml" | "svg" => Language::Html,
             "makefile" => Language::Shell,
+            "dotenv" => Language::Env,
             ext => Language::from_path(Path::new(&format!("x.{ext}"))),
         }
     }
@@ -112,7 +123,7 @@ impl Language {
         use Language::*;
         match self {
             Rust | C | Cpp | Go | JavaScript | TypeScript | Tsx | Php | Vue | Svelte => Some("//"),
-            Python | Shell | Toml => Some("#"),
+            Python | Shell | Toml | Yaml | Env => Some("#"),
             Sql => Some("--"),
             // Languages without a line comment (block-only or none).
             PlainText | Json | Markdown | Html | Css | Blade => None,
@@ -142,6 +153,8 @@ impl Language {
             Language::Vue => "Vue",
             Language::Svelte => "Svelte",
             Language::Sql => "SQL",
+            Language::Yaml => "YAML",
+            Language::Env => ".env",
         }
     }
 }
@@ -161,6 +174,15 @@ mod tests {
         );
         assert_eq!(Language::from_path(Path::new("a.vue")), Language::Vue);
         assert_eq!(Language::from_path(Path::new("Cargo.lock")), Language::Toml);
+        for yaml in ["docker-compose.yml", ".github/workflows/ci.yaml"] {
+            assert_eq!(Language::from_path(Path::new(yaml)), Language::Yaml);
+        }
+        for env in [".env", "app/.env.example", ".env.testing", "prod.env"] {
+            assert_eq!(Language::from_path(Path::new(env)), Language::Env, "{env}");
+        }
+        for other in [".envrc", "environment", "env.php"] {
+            assert_ne!(Language::from_path(Path::new(other)), Language::Env);
+        }
         assert_eq!(
             Language::from_path(Path::new("weird.xyz")),
             Language::PlainText

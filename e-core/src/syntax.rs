@@ -197,6 +197,16 @@ fn grammar(language: Language) -> Option<Grammar> {
             String::new(),
             String::new(),
         ),
+        // Its `true` and `false` are a `@boolean`, which isn't among NAMES.
+        Language::Yaml => (
+            tree_sitter_yaml::LANGUAGE.into(),
+            format!(
+                "{}\n(boolean_scalar) @constant.builtin\n",
+                tree_sitter_yaml::HIGHLIGHTS_QUERY
+            ),
+            String::new(),
+            String::new(),
+        ),
         // Blade (Laravel/Livewire) and Vue SFCs are HTML-dominant; use the
         // HTML grammar so tags, attributes and Tailwind classes highlight.
         Language::Html | Language::Blade | Language::Vue => (
@@ -319,8 +329,124 @@ fn spans_for(language: Language, text: &str) -> Vec<Span> {
         Language::Php => merge_spans(ts_spans(Language::Php, text), php_sql_spans(text)),
         // Standalone SQL (the database console) uses the SQL grammar directly.
         Language::Sql => sql_spans(text),
+        Language::Env => env_spans(text),
         _ => ts_spans(language, text),
     }
+}
+
+// ---- .env ----------------------------------------------------------------------
+
+/// A `.env` file, as phpdotenv reads it: `NAME=value` a line, with `#`
+/// comments, quoted values that may run over several lines, and `${OTHER}`
+/// standing for another variable except in single quotes.
+fn env_spans(text: &str) -> Vec<Span> {
+    use HighlightKind as K;
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < b.len() {
+        let eol = text[at..].find('\n').map_or(b.len(), |n| at + n);
+        let line = &text[at..eol];
+        let mut pos = at + (line.len() - line.trim_start().len());
+        let mut next = eol + 1;
+        if b.get(pos) == Some(&b'#') {
+            out.push((pos, eol, K::Comment));
+            at = next;
+            continue;
+        }
+        if let Some(rest) = text[pos..eol].strip_prefix("export") {
+            let name = rest.trim_start();
+            if name.len() < rest.len() {
+                out.push((pos, pos + "export".len(), K::Keyword));
+                pos = eol - name.len();
+            }
+        }
+        let Some(equals) = text[pos..eol].find('=').map(|n| pos + n) else {
+            at = next;
+            continue;
+        };
+        let name = text[pos..equals].trim_end();
+        if !name.is_empty() {
+            out.push((pos, pos + name.len(), K::Property));
+        }
+        out.push((equals, equals + 1, K::Operator));
+
+        let value = &text[equals + 1..eol];
+        let start = eol - value.trim_start_matches([' ', '\t']).len();
+        // Where the value ends, and what is left of its last line.
+        let rest = match b.get(start) {
+            Some(&quote @ (b'"' | b'\'')) => {
+                // Without an end anywhere, it is one being typed: this line.
+                let end = closing_quote(b, start, quote).map_or(eol, |e| e + 1);
+                env_value(text, start..end, quote == b'"', &mut out);
+                next = text[end..].find('\n').map_or(b.len(), |n| end + n) + 1;
+                end
+            }
+            _ => {
+                let raw = &text[start..eol];
+                // A `#` starts a comment only at the start or after a space:
+                // passwords have them too.
+                let comment = raw
+                    .match_indices('#')
+                    .map(|(i, _)| i)
+                    .find(|&i| i == 0 || raw.as_bytes()[i - 1].is_ascii_whitespace());
+                let end = start + raw[..comment.unwrap_or(raw.len())].trim_end().len();
+                let word = &text[start..end];
+                if matches!(
+                    word.trim_matches(['(', ')']).to_ascii_lowercase().as_str(),
+                    "true" | "false" | "null" | "empty"
+                ) {
+                    out.push((start, end, K::Constant));
+                } else if !word.is_empty() && word.parse::<f64>().is_ok() {
+                    out.push((start, end, K::Number));
+                } else {
+                    env_value(text, start..end, true, &mut out);
+                }
+                end
+            }
+        };
+        let tail = &text[rest..(next - 1).min(b.len())];
+        if let Some(i) = tail.find('#') {
+            out.push((rest + i, rest + tail.trim_end().len(), K::Comment));
+        }
+        at = next;
+    }
+    out
+}
+
+/// The `quote` that closes the one at `open`, past any behind a backslash.
+fn closing_quote(b: &[u8], open: usize, quote: u8) -> Option<usize> {
+    let mut i = open + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            c if c == quote => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The text of a value, with the `${NAME}` in it picked out when they count.
+fn env_value(text: &str, range: std::ops::Range<usize>, variables: bool, out: &mut Vec<Span>) {
+    let mut from = range.start;
+    let mut push = |s: usize, e: usize, kind| {
+        if e > s {
+            out.push((s, e, kind));
+        }
+    };
+    // In single quotes, `${` is only text.
+    let limit = if variables { range.end } else { from };
+    while let Some(open) = text[from..limit].find("${").map(|n| from + n) {
+        let Some(close) = text[open..limit].find('}').map(|n| open + n + 1) else {
+            break;
+        };
+        push(from, open, HighlightKind::String);
+        push(open, close, HighlightKind::Variable);
+        from = close;
+    }
+    push(from, range.end, HighlightKind::String);
 }
 
 // ---- Markdown ------------------------------------------------------------------
@@ -362,7 +488,8 @@ fn markdown_spans(text: &str) -> Vec<Span> {
             Event::Start(Tag::Table(_)) => table_marks(text, range, &mut marks),
             Event::Rule => blocks.push((range.start, range.end, K::Punctuation)),
             Event::Start(Tag::MetadataBlock(_)) => {
-                blocks.push((range.start, range.end, K::Comment))
+                blocks.push((range.start, range.end, K::Punctuation));
+                fence = Some((Language::Yaml, Vec::new()));
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 blocks.push((range.start, range.end, K::Punctuation));
@@ -372,7 +499,7 @@ fn markdown_spans(text: &str) -> Vec<Span> {
                 };
                 fence = Some((language, Vec::new()));
             }
-            Event::End(TagEnd::CodeBlock) => {
+            Event::End(TagEnd::CodeBlock | TagEnd::MetadataBlock(_)) => {
                 if let Some((language, pieces)) = fence.take() {
                     code.extend(code_block_spans(text, language, &pieces));
                 }
@@ -1496,6 +1623,7 @@ impl SyntaxTree {
                 | Language::Cpp
                 | Language::Json
                 | Language::Css
+                | Language::Yaml
         )
     }
 
@@ -2104,6 +2232,74 @@ mod tests {
         assert_eq!(Language::from_fence("js"), Language::JavaScript);
         assert_eq!(Language::from_fence("{.python}"), Language::PlainText);
         assert_eq!(Language::from_fence(""), Language::PlainText);
+    }
+
+    #[test]
+    fn yaml_keys_values_and_comments() {
+        use HighlightKind::*;
+        const TEXT: &str = "# ci\nname: Build # now\non:\n  push: {branches: [main]}\nretries: 3\ndebug: true\nenv: &base\n  \"KEY\": 'v'\nrun: |\n  cargo test\nuse: *base\n";
+        let k = |line, needle| kind_at(Language::Yaml, TEXT, line, needle);
+        assert_eq!(k(0, "# ci"), Some(Comment));
+        assert_eq!(k(1, "name"), Some(Property));
+        assert_eq!(k(1, ":"), Some(Punctuation));
+        assert_eq!(k(1, "Build"), Some(String));
+        assert_eq!(k(1, "# now"), Some(Comment));
+        assert_eq!(k(3, "branches"), Some(Property));
+        assert_eq!(k(3, "main"), Some(String));
+        assert_eq!(k(4, "3"), Some(Number));
+        assert_eq!(k(5, "true"), Some(Constant));
+        assert_eq!(k(6, "base"), Some(Label));
+        assert_eq!(k(7, "\"KEY"), Some(Property));
+        assert_eq!(k(7, "'v"), Some(String));
+        assert_eq!(k(9, "cargo"), Some(String));
+        assert_eq!(k(10, "base"), Some(Label));
+        // The same in a README's fence and its front matter.
+        let md = "---\ntitle: Hi\n---\n\n```yaml\na: 1\n```\n";
+        assert_eq!(kind_at(Language::Markdown, md, 0, "---"), Some(Punctuation));
+        assert_eq!(kind_at(Language::Markdown, md, 1, "title"), Some(Property));
+        assert_eq!(kind_at(Language::Markdown, md, 1, "Hi"), Some(String));
+        assert_eq!(kind_at(Language::Markdown, md, 5, "a"), Some(Property));
+    }
+
+    #[test]
+    fn env_names_values_and_variables() {
+        use HighlightKind::*;
+        const TEXT: &str = "# app\nAPP_NAME=\"My ${APP} app\" # shown\nAPP_DEBUG=true\nexport PORT=8000\nURL=https://x.test/#top\nPASS=a#b #c\nRAW='${NO}'\nEMPTY=\nKEY=\"one\ntwo=2\"\nLAST=\"open\nnot a line\nMAIL=\u{e6}@x.no\r\n";
+        let k = |line, needle| kind_at(Language::Env, TEXT, line, needle);
+        assert_eq!(k(0, "# app"), Some(Comment));
+        assert_eq!(k(1, "APP_NAME"), Some(Property));
+        assert_eq!(k(1, "="), Some(Operator));
+        assert_eq!(k(1, "\"My"), Some(String));
+        assert_eq!(k(1, "${APP}"), Some(Variable));
+        assert_eq!(k(1, "app\""), Some(String));
+        assert_eq!(k(1, "# shown"), Some(Comment));
+        assert_eq!(k(2, "true"), Some(Constant));
+        assert_eq!(k(3, "export"), Some(Keyword));
+        assert_eq!(k(3, "PORT"), Some(Property));
+        assert_eq!(k(3, "8000"), Some(Number));
+        assert_eq!(k(4, "#top"), Some(String));
+        assert_eq!(k(5, "#b"), Some(String));
+        assert_eq!(k(5, "#c"), Some(Comment));
+        assert_eq!(k(6, "${NO}"), Some(String));
+        assert_eq!(k(9, "two=2"), Some(String), "a value over two lines");
+        assert_eq!(k(10, "\"open"), Some(String));
+        assert_eq!(k(11, "not"), None, "an unfinished quote keeps to its line");
+        assert_eq!(k(12, "\u{e6}"), Some(String));
+    }
+
+    /// Cut anywhere, the spans stay in order, apart and on character bounds.
+    #[test]
+    fn env_spans_never_overlap_or_leave_the_text() {
+        let text = "A=\"\u{e6}${B}\\\"x\"#c\n export  C = 'd\n\n\u{1f600}=${E\n=#\n#\nF=\\";
+        for (cut, _) in text.char_indices().chain([(text.len(), ' ')]) {
+            for part in [&text[..cut], &text[cut..]] {
+                let mut end = 0;
+                for (s, e, _) in spans_for(Language::Env, part) {
+                    assert!(s >= end && e > s && part.get(s..e).is_some(), "{part:?}");
+                    end = e;
+                }
+            }
+        }
     }
 
     #[test]

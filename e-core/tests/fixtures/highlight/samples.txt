@@ -73,3 +73,27 @@ int main(void) {
   "list": [1, -2, 3e4, "x\"y"],
   "nested": { "a": { "b": [] } }
 }
+=== yaml
+# Deploys on a tag.
+name: Deploy
+on:
+  push:
+    tags: ["v*"]
+env: &defaults
+  APP_ENV: production
+  DEBUG: false
+  RETRIES: 3
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      <<: *defaults
+      "QUOTED KEY": 'it''s'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          composer install
+          php artisan migrate --force
+      - {name: Inline, if: "github.ref == 'x'"}
+  empty: ~

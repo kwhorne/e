@@ -1380,6 +1380,7 @@ dependencies = [
  "tree-sitter-sequel",
  "tree-sitter-svelte-ng",
  "tree-sitter-typescript",
+ "tree-sitter-yaml",
  "unicode-width 0.2.3",
 ]
 
@@ -6108,6 +6109,16 @@ name = "tree-sitter-typescript"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-yaml"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4398ce38cb0547c54f972b4b4fe6ec192d7cf432e838f1a45996c6ee3eb5c214"
 dependencies = [
  "cc",
  "tree-sitter-language",

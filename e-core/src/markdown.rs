@@ -651,7 +651,7 @@ fn parse_source(text: &str) -> (Flow, Vec<(String, usize)>) {
         base = text.len() - rest.len();
         b.flow.push(
             Block::Code {
-                language: Language::PlainText,
+                language: Language::Yaml,
                 code: yaml.trim_end().to_string(),
             },
             0..base,

@@ -6,8 +6,8 @@
 highlighting. Supported languages include:
 
 Rust · Python · JavaScript · TypeScript · Go · C / C++ · JSON · PHP · HTML ·
-CSS · Blade · Vue · Svelte · SQL · Markdown (with fenced code blocks coloured in
-their own language)
+CSS · Blade · Vue · Svelte · SQL · YAML · `.env` · Markdown (with front matter
+and fenced code blocks coloured in their own language)
 
 TOML and shell scripts are recognised (for comments and the status bar) but
 not yet coloured.

@@ -25,6 +25,13 @@ pub struct GhostText {
     pub text: String,
 }
 
+/// Whether files in `language` get suggestions: code does, prose without a
+/// language doesn't — and never a `.env`, whose text is passwords and keys
+/// that no model needs to read.
+fn completes(language: Language) -> bool {
+    !matches!(language, Language::PlainText | Language::Env)
+}
+
 /// The code model used for completions. A small, fast FIM model by default.
 fn model() -> String {
     std::env::var("E_COMPLETION_MODEL").unwrap_or_else(|_| "qwen2.5-coder".to_string())
@@ -112,7 +119,7 @@ impl AppState {
         let Some(buf) = self.buffer(buffer_id) else {
             return;
         };
-        if buf.file.language == Language::PlainText {
+        if !completes(buf.file.language) {
             return;
         }
         let Some(editor) = buf.editor.get_untracked() else {
@@ -191,5 +198,19 @@ impl AppState {
         self.editor
             .buffers
             .with_untracked(|bs| bs.iter().find(|b| b.id == id).cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dotenv_file_is_never_read_for_suggestions() {
+        use std::path::Path;
+        for env in [".env", ".env.production", "prod.env"] {
+            assert!(!completes(Language::from_path(Path::new(env))), "{env}");
+        }
+        assert!(completes(Language::Php));
     }
 }

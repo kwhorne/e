@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Colours for YAML and `.env` files.** Docker Compose, GitHub workflows and the
+  like, YAML blocks and front matter in Markdown, and `.env` with its
+  `.env.example` and `.env.testing`: names, values, comments and `${OTHER}`
+  inside a value. `⌘/` comments lines in both. AI completion stays away from
+  `.env` files.
+
 ## [0.42.1] - 2027-01-01
 
 ### Deprecated

@@ -38,6 +38,8 @@ fn lang_id(language: Language) -> &'static str {
         Toml => "toml",
         Markdown => "markdown",
         Shell => "shell",
+        Yaml => "yaml",
+        Env => "dotenv",
         _ => "plaintext",
     }
 }

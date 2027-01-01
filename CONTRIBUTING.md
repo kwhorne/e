@@ -43,6 +43,7 @@ skip themselves when it isn't installed.
   agent socket — keys, commands, the `⌘.` menu — and checks what `ui_state`
   says is on screen. Run it when a change touches the editor, the gutter or a
   flow end to end; add a flow in `e-app/tests/ui_flows.rs` for a new one.
+  CI runs them too, and keeps the log and a screenshot of a flow that failed.
 - **Dependencies**: after changing `Cargo.lock`, `cargo deny check advisories`
   (`cargo install cargo-deny`) looks for known vulnerabilities, as the Advisories
   workflow does every Monday.

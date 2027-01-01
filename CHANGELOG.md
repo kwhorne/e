@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The agent socket's `key` and `click` answer once the window has handled them,
+  also when it is slow about it, so what is asked next finds what they did.
+
 ## [0.45.0] - 2027-01-01
 
 ### Added

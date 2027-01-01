@@ -193,6 +193,23 @@ fn drives_ui_as_person(method: &str) -> bool {
     )
 }
 
+/// Send `answer` once the keys or the click `ticket` is for have been handled,
+/// and no sooner than `ms` from now, so what is asked next (a `ui_state`, a
+/// `command`) finds what they did. Something that holds them up for good, such
+/// as a window being resized, doesn't hold up the answer.
+fn answer_when_handled(ticket: u64, ms: u64, reply: Sender<Value>, answer: Value) {
+    fn check(ticket: u64, ms: u64, left: u32, reply: Sender<Value>, answer: Value) {
+        floem::action::exec_after(Duration::from_millis(ms), move |_| {
+            if left == 0 || crate::synthetic_keys::handled(ticket) {
+                let _ = reply.send(answer);
+            } else {
+                check(ticket, 20, left - 1, reply, answer);
+            }
+        });
+    }
+    check(ticket, ms, 250, reply, answer);
+}
+
 /// Resolve the path a `propose_edit` names against the workspace, and refuse
 /// one outside it.
 ///
@@ -867,13 +884,12 @@ fn dispatch(state: AppState, req: &Value, reply: Sender<Value>) {
                 return;
             };
             let modifiers = req.get("modifiers").and_then(Value::as_str).unwrap_or("");
-            if let Err(e) = crate::synthetic_keys::click(x, y, modifiers) {
-                let _ = reply.send(json!({"ok": false, "error": e}));
-                return;
+            match crate::synthetic_keys::click(x, y, modifiers) {
+                Ok(ticket) => answer_when_handled(ticket, 80, reply, json!({"ok": true})),
+                Err(e) => {
+                    let _ = reply.send(json!({"ok": false, "error": e}));
+                }
             }
-            floem::action::exec_after(std::time::Duration::from_millis(80), move |_| {
-                let _ = reply.send(json!({"ok": true}));
-            });
             return;
         }
         "key" => {
@@ -901,19 +917,18 @@ fn dispatch(state: AppState, req: &Value, reply: Sender<Value>) {
                 );
                 return;
             }
-            if let Err(e) = crate::synthetic_keys::press(&strokes) {
-                let _ = reply.send(json!({"ok": false, "error": e}));
-                return;
-            }
-            // Answer once the keys have been handled, so a `ui_state` sent
-            // next sees what they did.
             let n = strokes.len();
-            floem::action::exec_after(
-                std::time::Duration::from_millis(50 + 10 * n as u64),
-                move |_| {
-                    let _ = reply.send(json!({"ok": true, "pressed": n}));
-                },
-            );
+            match crate::synthetic_keys::press(&strokes) {
+                Ok(ticket) => answer_when_handled(
+                    ticket,
+                    50 + 10 * n as u64,
+                    reply,
+                    json!({"ok": true, "pressed": n}),
+                ),
+                Err(e) => {
+                    let _ = reply.send(json!({"ok": false, "error": e}));
+                }
+            }
             return;
         }
 

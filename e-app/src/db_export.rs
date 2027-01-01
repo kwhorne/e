@@ -148,6 +148,18 @@ fn markdown(result: &QueryResult) -> String {
     out
 }
 
+/// A column `INSERT`s can't be written for: the grid has only the size of its
+/// larger binary values, and that would go in as the value.
+pub fn column_without_values(result: &QueryResult) -> Option<&str> {
+    result.columns.iter().enumerate().find_map(|(i, name)| {
+        result
+            .rows
+            .iter()
+            .any(|r| matches!(r.get(i), Some(Some(v)) if e_db::is_opaque_binary(v)))
+            .then_some(name.as_str())
+    })
+}
+
 /// One `INSERT` per row, names and values quoted the way `engine` reads
 /// them (a backslash in a MySQL value would otherwise end the string).
 fn sql_inserts(result: &QueryResult, table: &str, engine: &str) -> String {
@@ -220,6 +232,17 @@ mod tests {
         let m = format(&sample(), Format::Markdown, "t", "sqlite");
         assert!(m.starts_with("| id | name |\n| --- | --- |\n"));
         assert!(m.contains("| 1 | Alice |"));
+    }
+
+    #[test]
+    fn a_binary_value_too_long_to_show_is_not_inserted() {
+        let mut r = sample();
+        assert_eq!(column_without_values(&r), None);
+        r.rows[1][1] = Some(e_db::binary_cell(&[7; 200]));
+        assert_eq!(column_without_values(&r), Some("name"));
+        // A short one is there in full.
+        r.rows[1][1] = Some(e_db::binary_cell(&[7; 16]));
+        assert_eq!(column_without_values(&r), None);
     }
 
     #[test]

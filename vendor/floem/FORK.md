@@ -83,6 +83,12 @@ local changes forward. Record any local patches in this file as they land:
   Covered by `editor-core/tests/edit_robustness.rs`, including a 2000-case
   generated sweep of degenerate selections that must not abort.
 
+- **`editor-core/src/editor.rs`: line commands at the end of a file, and with
+  several carets.** Moving or duplicating a last line that has no final newline
+  joined it to its neighbour (`a⏎b` became `ba⏎`), and Delete Line with several
+  carets deleted every line between the first and the last. Covered by
+  `editor-core/tests/line_commands.rs`.
+
 - **`src/views/rich_text.rs`: text selection.** Added an opt-in
   `RichText::selectable()` (+ `selection_color()`) that ports the pointer /
   copy / highlight machinery from `Label` into `RichText`, so styled rich text

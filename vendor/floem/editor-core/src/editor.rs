@@ -44,6 +44,25 @@ fn format_start_end(
     }
 }
 
+/// The newline `text` ends with, or nothing.
+fn newline_at_end(text: &str) -> &str {
+    let bare = text.strip_suffix('\n').unwrap_or(text);
+    &text[bare.strip_suffix('\r').unwrap_or(bare).len()..]
+}
+
+/// The text of two neighbouring runs of lines the other way around, when the
+/// `lower` ends the file without a newline: it takes the one of `upper`, or the
+/// two would be one line. `None` when the lines can simply change places.
+fn swap_with_unended(buffer: &Buffer, upper: Range<usize>, lower: Range<usize>) -> Option<String> {
+    let (upper, lower) = (buffer.slice_to_cow(upper), buffer.slice_to_cow(lower));
+    if lower.is_empty() || lower.ends_with('\n') {
+        return None;
+    }
+    let newline = newline_at_end(&upper);
+    let upper = &upper[..upper.len() - newline.len()];
+    Some(format!("{lower}{newline}{upper}"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditType {
     InsertChars,
@@ -723,14 +742,22 @@ impl Action {
             let start = buffer.offset_of_line(range.start);
             let end = buffer.offset_of_line(range.end);
 
-            let content = buffer.slice_to_cow(start..end).into_owned();
-            edits.push((
-                match direction {
-                    DuplicateDirection::Up => Selection::caret(end),
-                    DuplicateDirection::Down => Selection::caret(start),
-                },
-                content,
-            ));
+            let mut content = buffer.slice_to_cow(start..end).into_owned();
+            let at = match direction {
+                DuplicateDirection::Up => end,
+                DuplicateDirection::Down => start,
+            };
+            // The last line may not end in a newline; its copy is still a
+            // line of its own.
+            if !content.ends_with('\n') {
+                let newline = buffer.line_ending().get_chars();
+                if at == end {
+                    content.insert_str(0, newline);
+                } else {
+                    content.push_str(newline);
+                }
+            }
+            edits.push((Selection::caret(at), content));
         }
 
         let edits = edits
@@ -774,16 +801,21 @@ impl Action {
                             let start = buffer.offset_of_line(start_line);
                             let end = buffer.offset_of_line(end_line + 1);
                             let content = buffer.slice_to_cow(start..end).to_string();
-                            let (text, delta, inval_lines) = buffer.edit(
-                                [
-                                    (&Selection::region(start, end), ""),
-                                    (
-                                        &Selection::caret(buffer.offset_of_line(start_line - 1)),
-                                        &content,
+                            let above = buffer.offset_of_line(start_line - 1);
+                            let (text, delta, inval_lines) =
+                                match swap_with_unended(buffer, above..start, start..end) {
+                                    Some(swapped) => buffer.edit(
+                                        [(&Selection::region(above, end), swapped.as_str())],
+                                        EditType::MoveLine,
                                     ),
-                                ],
-                                EditType::MoveLine,
-                            );
+                                    None => buffer.edit(
+                                        [
+                                            (&Selection::region(start, end), ""),
+                                            (&Selection::caret(above), &content),
+                                        ],
+                                        EditType::MoveLine,
+                                    ),
+                                };
                             deltas.push((text, delta, inval_lines));
                             region.start -= previous_line_len;
                             region.end -= previous_line_len;
@@ -801,21 +833,30 @@ impl Action {
                         let start_line = buffer.line_of_offset(region.min());
                         let end_line = buffer.line_of_offset(region.max());
                         if end_line < last_line {
-                            let next_line_len = buffer.line_content(end_line + 1).len();
+                            let mut next_line_len = buffer.line_content(end_line + 1).len();
 
                             let start = buffer.offset_of_line(start_line);
                             let end = buffer.offset_of_line(end_line + 1);
                             let content = buffer.slice_to_cow(start..end).to_string();
-                            let (text, delta, inval_lines) = buffer.edit(
-                                [
-                                    (
-                                        &Selection::caret(buffer.offset_of_line(end_line + 2)),
-                                        content.as_str(),
+                            let below = buffer.offset_of_line(end_line + 2);
+                            let (text, delta, inval_lines) =
+                                match swap_with_unended(buffer, start..end, end..below) {
+                                    Some(swapped) => {
+                                        // The line that passed it has got a newline.
+                                        next_line_len += newline_at_end(&content).len();
+                                        buffer.edit(
+                                            [(&Selection::region(start, below), swapped.as_str())],
+                                            EditType::MoveLine,
+                                        )
+                                    }
+                                    None => buffer.edit(
+                                        [
+                                            (&Selection::caret(below), content.as_str()),
+                                            (&Selection::region(start, end), ""),
+                                        ],
+                                        EditType::MoveLine,
                                     ),
-                                    (&Selection::region(start, end), ""),
-                                ],
-                                EditType::MoveLine,
-                            );
+                                };
                             deltas.push((text, delta, inval_lines));
                             region.start += next_line_len;
                             region.end += next_line_len;
@@ -1205,14 +1246,20 @@ impl Action {
             }
             DeleteLine => {
                 let selection = cursor.edit_selection(buffer);
-                let range = format_start_end(
-                    buffer,
-                    selection.min_offset()..selection.max_offset(),
-                    true,
-                    false,
-                    1,
-                );
-                let selection = Selection::region(range.start, range.end);
+                // The lines each caret is on, not the ones between them.
+                let mut lines: Vec<Range<usize>> = Vec::new();
+                for region in selection.regions() {
+                    let range =
+                        format_start_end(buffer, region.min()..region.max(), true, false, 1);
+                    match lines.last_mut() {
+                        Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                        _ => lines.push(range),
+                    }
+                }
+                let mut selection = Selection::new();
+                for line in lines {
+                    selection.add_region(SelRegion::new(line.start, line.end, None));
+                }
                 let (text, delta, inval_lines) = buffer.edit([(&selection, "")], EditType::Delete);
                 let selection = selection.apply_delta(&delta, true, InsertDrift::Default);
                 cursor.mode = CursorMode::Insert(selection);

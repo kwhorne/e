@@ -1069,7 +1069,7 @@ fn the_markdown_preview_follows_lines_and_ticks_tasks() {
     let s = app.wait_for("the top", |s| line(s) == 1.0);
     let pane = &s["preview"]["rect"];
     let width = pane[2].as_f64().unwrap() - pane[0].as_f64().unwrap();
-    click(pane, 1.0 - 4.0 / width, 0.99);
+    click(pane, 1.0 - 4.0 / width, 0.98);
     let before = app.wait_for("the last box, by the scroll bar", in_sight);
     let top = |s: &Value| s["editor"]["top"].as_f64().unwrap();
     let before = match top(&before) > 1.0 {
@@ -1078,6 +1078,8 @@ fn the_markdown_preview_follows_lines_and_ticks_tasks() {
     };
     assert!((line(&before) - top(&before)).abs() < 30.0, "{before:#}");
     assert_eq!(before["editor"]["line"], 1);
+    // In a small window, a message can be lying over the box.
+    app.wait_for("the messages gone", |s| s["toasts"] == json!([]));
     click(&before["preview"]["tasks"][1]["rect"], 0.5, 0.5);
     let after = app.wait_for("the last box cleared", |s| checked(s, 1) == false);
     std::thread::sleep(Duration::from_millis(400));
@@ -1143,8 +1145,9 @@ fn the_editor_follows_the_markdown_preview() {
         "{seen:?}"
     );
 
-    // The end of one is the end of the other.
-    bar(0.995);
+    // The end of one is the end of the other. (Not at the very bottom: that
+    // near the window's corner, macOS takes the click to resize it.)
+    bar(0.98);
     app.wait_for("the end of both", |s| top(s) > seen[3]);
     std::thread::sleep(Duration::from_millis(300));
     let at_end = app.state();

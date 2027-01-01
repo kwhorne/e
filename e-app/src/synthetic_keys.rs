@@ -196,10 +196,57 @@ unsafe fn queue(window: *mut objc2::runtime::AnyObject, event: *mut objc2::runti
         afterDelay: 0.0f64];
 }
 
-/// Press `strokes` in the editor's window, in order. They arrive once the
-/// current event has been handled.
+/// How many of the presses and clicks asked for the window has handled.
 #[cfg(target_os = "macos")]
-pub fn press(strokes: &[Stroke]) -> Result<(), String> {
+static HANDLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the press or click that `ticket` was given for has been handled. A
+/// busy window can take its time about it.
+#[cfg(target_os = "macos")]
+pub fn handled(ticket: u64) -> bool {
+    HANDLED.load(std::sync::atomic::Ordering::Relaxed) >= ticket
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn handled(_ticket: u64) -> bool {
+    true
+}
+
+#[cfg(target_os = "macos")]
+objc2::define_class!(
+    /// Queued behind the events of a press or click, to tell when they're done.
+    #[unsafe(super(objc2_foundation::NSObject))]
+    #[name = "EHandledMarker"]
+    struct HandledMarker;
+
+    impl HandledMarker {
+        #[unsafe(method(reached:))]
+        fn reached(&self, _: Option<&objc2::runtime::AnyObject>) {
+            HANDLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+);
+
+/// Queue the marker behind the events queued so far; returns its ticket.
+#[cfg(target_os = "macos")]
+unsafe fn queue_marker() -> u64 {
+    use objc2::runtime::AnyObject;
+    use objc2::{msg_send, sel, ClassType};
+    static QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // The run loop keeps the marker until it has called it.
+    let marker: objc2::rc::Retained<HandledMarker> = msg_send![HandledMarker::class(), new];
+    let nothing: *mut AnyObject = std::ptr::null_mut();
+    let _: () = msg_send![&*marker,
+        performSelector: sel!(reached:),
+        withObject: nothing,
+        afterDelay: 0.0f64];
+    QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// Press `strokes` in the editor's window, in order. They arrive once the
+/// current event has been handled; the ticket is for [`handled`].
+#[cfg(target_os = "macos")]
+pub fn press(strokes: &[Stroke]) -> Result<u64, String> {
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::MainThreadMarker;
@@ -233,8 +280,8 @@ pub fn press(strokes: &[Stroke]) -> Result<(), String> {
                 queue(window, event);
             }
         }
+        Ok(queue_marker())
     }
-    Ok(())
 }
 
 /// Click the left mouse button at `(x, y)` in the editor's window, in points
@@ -242,7 +289,7 @@ pub fn press(strokes: &[Stroke]) -> Result<(), String> {
 /// halved on a Retina display, puts it. `modifiers` are held, as in a chord
 /// (`"alt"`, `"cmd+shift"`).
 #[cfg(target_os = "macos")]
-pub fn click(x: f64, y: f64, modifiers: &str) -> Result<(), String> {
+pub fn click(x: f64, y: f64, modifiers: &str) -> Result<u64, String> {
     use objc2::msg_send;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::MainThreadMarker;
@@ -276,8 +323,8 @@ pub fn click(x: f64, y: f64, modifiers: &str) -> Result<(), String> {
             }
             queue(window, event);
         }
+        Ok(queue_marker())
     }
-    Ok(())
 }
 
 /// The flags for modifiers named as in a chord: `"alt"`, `"cmd+shift"`.
@@ -300,12 +347,12 @@ fn modifier_flags(modifiers: &str) -> Result<usize, String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn press(_strokes: &[Stroke]) -> Result<(), String> {
+pub fn press(_strokes: &[Stroke]) -> Result<u64, String> {
     Err("pressing keys is only supported on macOS".into())
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn click(_x: f64, _y: f64, _modifiers: &str) -> Result<(), String> {
+pub fn click(_x: f64, _y: f64, _modifiers: &str) -> Result<u64, String> {
     Err("clicking is only supported on macOS".into())
 }
 

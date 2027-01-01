@@ -3078,8 +3078,7 @@ pub fn query(conn: &Conn, sql: &str, max: usize) -> Result<QueryResult, String> 
             let _running = conn.sqlite_running(&c);
             if select {
                 let mut stmt = c.prepare(sql).map_err(|e| e.to_string())?;
-                let columns: Vec<String> =
-                    stmt.column_names().iter().map(|s| s.to_string()).collect();
+                let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
                 let ncols = columns.len();
                 let mut rows = Vec::new();
                 let mut truncated = false;

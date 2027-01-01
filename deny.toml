@@ -1,0 +1,17 @@
+# `cargo deny check advisories`, run by .github/workflows/advisories.yml: the
+# crates e is built from against the RustSec database of known vulnerabilities.
+
+[graph]
+# What e is built for. Crates that only sit in Cargo.lock aren't looked at.
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]
+
+[advisories]
+version = 2
+# A vulnerability fails the check wherever the crate comes from. "Nobody
+# maintains this any more" does only for crates we chose ourselves.
+unmaintained = "workspace"

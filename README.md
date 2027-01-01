@@ -188,7 +188,7 @@ Full user documentation also lives in [`docs/`](docs/README.md):
 
 ### Requirements
 
-- [Rust](https://rustup.rs) 1.87 or newer
+- [Rust](https://rustup.rs) 1.89 or newer
 - A language server on your `PATH` for any language you want LSP features for
   (e.g. `intelephense`, `rust-analyzer`, `clangd`)
 - **Linux:** the system libraries listed under

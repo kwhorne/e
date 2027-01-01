@@ -7,7 +7,7 @@ up and the conventions we follow.
 
 1. Install [Rust](https://rustup.rs) with rustup. It fetches the version in
    `rust-toolchain.toml`, the one CI uses, the first time you build. (Without
-   rustup, 1.87 or newer builds e, but Clippy may not agree with CI's.)
+   rustup, 1.89 or newer builds e, but Clippy may not agree with CI's.)
 2. Fork and clone the repository.
 3. Build and run:
    ```sh
@@ -43,6 +43,9 @@ skip themselves when it isn't installed.
   agent socket — keys, commands, the `⌘.` menu — and checks what `ui_state`
   says is on screen. Run it when a change touches the editor, the gutter or a
   flow end to end; add a flow in `e-app/tests/ui_flows.rs` for a new one.
+- **Dependencies**: after changing `Cargo.lock`, `cargo deny check advisories`
+  (`cargo install cargo-deny`) looks for known vulnerabilities, as the Advisories
+  workflow does every Monday.
 - Keep commits focused and write clear, descriptive messages.
 - If your change is user-facing, add an entry to [`CHANGELOG.md`](CHANGELOG.md)
   under the `Unreleased` section.

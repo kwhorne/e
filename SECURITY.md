@@ -2,12 +2,14 @@
 
 ## Supported Versions
 
-`e` is in early development. Security fixes are applied to the latest release on
-the `main` branch.
+Security fixes go into a new release, so only the newest one is supported:
+[the latest release](https://github.com/kwhorne/e/releases/latest). e tells you
+when there is a newer version than yours.
 
-| Version | Supported |
-| ------- | --------- |
-| 0.2.x   | ✅        |
+On Intel Macs, 0.42.1 was the last version. It gets no further fixes.
+
+The libraries e is built from are checked against known vulnerabilities every
+week, and whenever they change.
 
 ## Reporting a Vulnerability
 

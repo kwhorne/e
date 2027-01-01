@@ -2391,7 +2391,14 @@ fn find_conflict(text: &str, cursor: usize) -> Option<(usize, usize, String, Str
             .unwrap_or(text.len());
 
         if (start..end).contains(&cursor) {
-            let current = text[after_marker..sep].to_string();
+            // In the diff3 style, what both came from follows `|||||||`.
+            let ours = &text[after_marker..sep];
+            let current = match ours.find("\n|||||||") {
+                _ if ours.starts_with("|||||||") => "",
+                Some(i) => &ours[..i + 1],
+                None => ours,
+            }
+            .to_string();
             let incoming = text[after_sep..gt].to_string();
             return Some((start, end, current, incoming));
         }
@@ -3434,5 +3441,28 @@ mod find_tests {
         );
         assert!(whole_word_occurrences("blåfoo", "foo").is_empty());
         assert_eq!(whole_word_occurrences("$x x", "x"), vec![(3, 4)]);
+    }
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use super::find_conflict;
+
+    #[test]
+    fn a_conflict_keeps_neither_the_base_nor_its_marker() {
+        let at = |t: &str| find_conflict(t, 0).map(|c| (c.2, c.3)).unwrap();
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            at("<<<<<<< H\nA\n=======\nB\n>>>>>>> x\n"),
+            pair("A\n", "B\n")
+        );
+        assert_eq!(
+            at("<<<<<<< H\nA\n||||||| abc\nO\n=======\nB\n>>>>>>> x\n"),
+            pair("A\n", "B\n")
+        );
+        assert_eq!(
+            at("<<<<<<< H\n||||||| abc\nO\n=======\nB\n>>>>>>> x\n"),
+            pair("", "B\n")
+        );
     }
 }

@@ -4,6 +4,12 @@ use super::*;
 use floem::views::editor::core::indent::{auto_detect_indent_style, IndentStyle};
 use floem::views::editor::core::xi_rope::Rope;
 
+/// The path a tab for `path` goes by.
+fn canonical_or_as_is(path: impl Into<PathBuf>) -> PathBuf {
+    let path = path.into();
+    path.canonicalize().unwrap_or(path)
+}
+
 impl AppState {
     // ---- External file changes -----------------------------------------
 
@@ -366,10 +372,13 @@ impl AppState {
     }
 
     pub(crate) fn buffer_id_by_path(&self, path: &str) -> Option<u64> {
-        let canon = std::path::Path::new(path).canonicalize().ok();
+        // As `open_path` names it: a file that isn't there (yet, or any more)
+        // goes by the path it was asked for, never by none at all, which is
+        // how an untitled tab goes.
+        let canon = canonical_or_as_is(path);
         self.editor.buffers.with(|bs| {
             bs.iter()
-                .find(|b| b.file.path.as_deref() == canon.as_deref())
+                .find(|b| b.file.path.as_ref() == Some(&canon))
                 .map(|b| b.id)
         })
     }
@@ -629,7 +638,7 @@ impl AppState {
     }
 
     pub(crate) fn open_path_in_app_scope(&self, path: PathBuf) {
-        let canon = path.canonicalize().unwrap_or(path);
+        let canon = canonical_or_as_is(path);
 
         // Already open? Focus the existing tab.
         let existing = self.editor.buffers.with(|bs| {

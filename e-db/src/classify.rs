@@ -46,6 +46,9 @@ pub(crate) struct Dialect {
     backslash_escapes: bool,
     /// `#` starts a line comment.
     hash_comments: bool,
+    /// `--` starts a comment only before a space (MySQL): `5 --1` is `5 - (-1)`,
+    /// and what follows it is SQL.
+    spaced_dashes: bool,
     /// MySQL's block comments: the body of `/*! … */` and `/*+ … */` is
     /// SQL, and the first `*/` ends a comment. Otherwise (PostgreSQL) every
     /// `/* … */` is a comment, and they nest.
@@ -60,13 +63,20 @@ pub(crate) struct Dialect {
 pub(crate) const MYSQLISH: Dialect = Dialect {
     backslash_escapes: true,
     hash_comments: true,
+    spaced_dashes: true,
     mysql_comments: true,
     dollar_quotes: false,
     escape_strings: false,
 };
+/// ClickHouse: as MySQL, but any `--` starts a comment.
+pub(crate) const CLICKHOUSE: Dialect = Dialect {
+    spaced_dashes: false,
+    ..MYSQLISH
+};
 pub(crate) const STANDARD: Dialect = Dialect {
     backslash_escapes: false,
     hash_comments: false,
+    spaced_dashes: false,
     mysql_comments: false,
     dollar_quotes: true,
     escape_strings: true,
@@ -82,6 +92,7 @@ pub(crate) const STANDARD: Dialect = Dialect {
 pub(crate) const SQLITE: Dialect = Dialect {
     backslash_escapes: false,
     hash_comments: false,
+    spaced_dashes: false,
     mysql_comments: true,
     dollar_quotes: false,
     escape_strings: false,
@@ -94,7 +105,8 @@ pub(crate) fn dialect_for(engine: &str) -> Dialect {
     match engine {
         "postgres" | "postgresql" | "pgsql" => STANDARD,
         "sqlite" => SQLITE,
-        // MySQL, MariaDB and ClickHouse: `\` escapes, `#` comments.
+        "clickhouse" | "ch" => CLICKHOUSE,
+        // MySQL and MariaDB: `\` escapes, `#` comments.
         _ => MYSQLISH,
     }
 }
@@ -113,6 +125,7 @@ pub(crate) fn opaque(sql: &str, d: Dialect) -> Vec<std::ops::Range<usize>> {
 pub(crate) const BACKSLASH_POSTGRES: Dialect = Dialect {
     backslash_escapes: true,
     hash_comments: false,
+    spaced_dashes: false,
     mysql_comments: false,
     dollar_quotes: true,
     escape_strings: true,
@@ -324,9 +337,12 @@ fn scan(sql: &str, d: Dialect, comments: bool) -> Vec<(Tok, std::ops::Range<usiz
                 out.push((Tok::Str, byte(i)..byte(j + len)));
                 i = j + len;
             }
-            // (MySQL wants a space after `--`; both readings take `--x` for a
-            // comment anyway, as every other engine does.)
-            '-' if next == Some('-') => {
+            '-' if next == Some('-')
+                && (!d.spaced_dashes
+                    || chars
+                        .get(i + 2)
+                        .is_none_or(|c| c.is_whitespace() || c.is_control())) =>
+            {
                 let start = i;
                 while i < chars.len() && chars[i] != '\n' {
                     i += 1;
@@ -344,10 +360,15 @@ fn scan(sql: &str, d: Dialect, comments: bool) -> Vec<(Tok, std::ops::Range<usiz
                     out.push((Tok::Comment, byte(start)..byte(i)));
                 }
             }
-            // MySQL runs the body of `/*! … */` (and hints in `/*+ … */` are
-            // still SQL), so there only a plain block comment is skipped.
+            // MySQL runs the body of `/*! … */`, MariaDB that of `/*M! … */` too
+            // (and hints in `/*+ … */` are still SQL), so there only a plain
+            // block comment is skipped.
             '/' if next == Some('*')
-                && !(d.mysql_comments && matches!(chars.get(i + 2), Some('!') | Some('+'))) =>
+                && !(d.mysql_comments
+                    && matches!(
+                        (chars.get(i + 2), chars.get(i + 3)),
+                        (Some('!' | '+'), _) | (Some('M'), Some('!'))
+                    )) =>
             {
                 let start = i;
                 i += 2;
@@ -522,6 +543,7 @@ fn read_only_in(sql: &str, d: Dialect) -> bool {
 /// counts as a write.
 pub fn is_read_only(sql: &str) -> bool {
     read_only_in(sql, MYSQLISH)
+        && read_only_in(sql, CLICKHOUSE)
         && read_only_in(sql, STANDARD)
         && read_only_in(sql, BACKSLASH_POSTGRES)
 }
@@ -558,7 +580,10 @@ fn rollback_in(sql: &str, d: Dialect) -> bool {
 /// through. (`ROLLBACK PREPARED` throws away another transaction's work and
 /// doesn't count.)
 pub(crate) fn is_rollback(sql: &str) -> bool {
-    rollback_in(sql, MYSQLISH) && rollback_in(sql, STANDARD) && rollback_in(sql, BACKSLASH_POSTGRES)
+    rollback_in(sql, MYSQLISH)
+        && rollback_in(sql, CLICKHOUSE)
+        && rollback_in(sql, STANDARD)
+        && rollback_in(sql, BACKSLASH_POSTGRES)
 }
 
 fn destructive_in(sql: &str, d: Dialect) -> Option<&'static str> {
@@ -629,6 +654,7 @@ fn destructive_in(sql: &str, d: Dialect) -> Option<&'static str> {
 /// one finding a reason is enough.
 pub fn is_destructive(sql: &str) -> Option<&'static str> {
     destructive_in(sql, MYSQLISH)
+        .or_else(|| destructive_in(sql, CLICKHOUSE))
         .or_else(|| destructive_in(sql, STANDARD))
         .or_else(|| destructive_in(sql, BACKSLASH_POSTGRES))
 }
@@ -636,6 +662,31 @@ pub fn is_destructive(sql: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_mysql_runs_of_a_comment_counts() {
+        for sql in [
+            "SELECT 1 --1; DELETE FROM t",
+            "SELECT 1 --1 INTO OUTFILE '/tmp/x'",
+            "SELECT 1 /*M!100100 INTO OUTFILE '/tmp/x' */",
+        ] {
+            assert!(!is_read_only(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 1 -- delete it",
+            "SELECT 1 --\n",
+            "SELECT 1 --",
+            "SELECT 5 --1",
+            "SELECT 1 /* More: delete */",
+        ] {
+            assert!(is_read_only(sql), "{sql}");
+        }
+        // Two statements to MySQL, and one with a comment to the others.
+        let sql = "SELECT 1 --1; SELECT 2";
+        assert_eq!(statement_ends(sql, dialect_for("mysql")).len(), 1);
+        assert!(statement_ends(sql, dialect_for("clickhouse")).is_empty());
+        assert!(statement_ends(sql, dialect_for("sqlite")).is_empty());
+    }
 
     #[test]
     fn only_one_statement_can_be_vouched_for() {

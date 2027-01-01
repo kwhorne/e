@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.42.1] - 2027-01-01
+
 ### Deprecated
 
 - **This is the last version for Intel Macs.** Later ones are for Apple Silicon.
@@ -3360,7 +3362,8 @@ PRD, phases 1–5. The Database panel (⌘3) is now a complete daily driver.
 - Light/dark themes (`F8`), auto-save, format & trim on save.
 - Session persistence per workspace and a workspace-wide problems panel.
 
-[Unreleased]: https://github.com/kwhorne/e/compare/v0.42.0...HEAD
+[Unreleased]: https://github.com/kwhorne/e/compare/v0.42.1...HEAD
+[0.42.1]: https://github.com/kwhorne/e/compare/v0.42.0...v0.42.1
 [0.42.0]: https://github.com/kwhorne/e/compare/v0.41.1...v0.42.0
 [0.41.1]: https://github.com/kwhorne/e/compare/v0.41.0...v0.41.1
 [0.41.0]: https://github.com/kwhorne/e/compare/v0.40.0...v0.41.0

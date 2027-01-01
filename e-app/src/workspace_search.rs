@@ -179,12 +179,25 @@ fn walk_text_files(roots: &[PathBuf], open: &OpenTexts, mut visit: impl FnMut(Te
                 .unwrap_or(true)
         });
 
+    // A folder added to the workspace can lie inside another: its files come up
+    // once for each, and a replacement made twice is made in its own result.
+    let real: Vec<PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
+    let nested = real.iter().enumerate().any(|(i, a)| {
+        real.iter()
+            .enumerate()
+            .any(|(j, b)| i != j && a.starts_with(b))
+    });
+    let mut seen = std::collections::HashSet::new();
+
     for entry in builder.build() {
         let Ok(entry) = entry else { continue };
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }
         let path = entry.path();
+        if nested && !seen.insert(path.canonicalize().unwrap_or_else(|_| path.to_path_buf())) {
+            continue;
+        }
         if !open.is_empty() {
             let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
             if let Some(text) = open.get(&key) {
@@ -376,6 +389,27 @@ mod tests {
     ) -> ReplaceOutcome {
         let plan = plan_replace(roots, query, opts, open);
         apply_replace(roots, query, opts, replacement, open, &plan)
+    }
+
+    #[test]
+    fn a_folder_inside_another_is_replaced_in_once() {
+        let dir = scratch(&[("sub/a.txt", "user\n"), ("b.txt", "user\n")]);
+        let roots = [dir.clone(), dir.join("sub")];
+        assert_eq!(
+            plan_replace(&roots, "user", Default::default(), &none())
+                .files
+                .len(),
+            2
+        );
+        replace(&roots, "user", Default::default(), "user_id", &none());
+        for f in ["sub/a.txt", "b.txt"] {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(f)).unwrap(),
+                "user_id\n",
+                "{f}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);

@@ -7,6 +7,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -40,6 +41,19 @@ pub struct AgentClient {
     stdin: Arc<Mutex<ChildStdin>>,
     /// Set when the agent speaks ACP rather than Elyra's RPC.
     acp: Option<Arc<crate::acp::Acp>>,
+    closed: Arc<AtomicBool>,
+}
+
+/// Start `cmd` in a process group of its own, so that [`AgentClient::shutdown`]
+/// reaches what it starts: under `npx` the agent is a child of the child.
+fn own_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
 }
 
 impl AgentClient {
@@ -62,6 +76,7 @@ impl AgentClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        own_group(&mut cmd);
 
         let mut child = cmd
             .spawn()
@@ -74,6 +89,13 @@ impl AgentClient {
             .name("e-agent-reader".into())
             .spawn(move || {
                 pump(BufReader::new(stdout), &tx);
+                // The reader only ends with the process, and a turn it was in
+                // the middle of with it. Not installed, it ends here at once.
+                let _ = tx.send(AgentEvent::Error {
+                    message: "The agent has stopped. If it didn't start at all, check that \
+                              it is installed and runs in a terminal."
+                        .into(),
+                });
             })
             .context("failed to start reader thread")?;
 
@@ -82,6 +104,7 @@ impl AgentClient {
                 child: Arc::new(Mutex::new(child)),
                 stdin: Arc::new(Mutex::new(stdin)),
                 acp: None,
+                closed: Arc::default(),
             },
             rx,
         ))
@@ -105,6 +128,7 @@ impl AgentClient {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        own_group(&mut cmd);
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn agent '{program}'"))?;
@@ -129,6 +153,7 @@ impl AgentClient {
                 child: Arc::new(Mutex::new(child)),
                 stdin,
                 acp: Some(acp),
+                closed: Arc::default(),
             },
             rx,
         ))
@@ -258,9 +283,23 @@ impl AgentClient {
         Ok(())
     }
 
-    /// Terminate the process (best-effort).
+    /// True from [`shutdown`](Self::shutdown) on: what the agent said last, its
+    /// end among it, is then no longer for anyone.
+    pub fn closed(&self) -> Arc<AtomicBool> {
+        self.closed.clone()
+    }
+
+    /// Terminate the process and what it started (best-effort).
     pub fn shutdown(&self) {
+        let again = self.closed.swap(true, Ordering::SeqCst);
         if let Ok(mut child) = self.child.lock() {
+            // Once only: the number may be another group's after the wait.
+            #[cfg(unix)]
+            if !again {
+                // SAFETY: a plain system call; the group is the child's own.
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            }
+            let _ = again;
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -300,6 +339,37 @@ pub fn pump<R: BufRead>(mut reader: R, tx: &Sender<AgentEvent>) {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_that_is_not_there_says_so() {
+        let args = ["-c".to_string(), "exit 127".to_string()];
+        let (_client, rx) =
+            AgentClient::spawn("/bin/sh", &args, std::path::Path::new("/"), &[]).unwrap();
+        let last = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(matches!(last, Ok(AgentEvent::Error { .. })), "{last:?}");
+    }
+
+    /// As with `npx`, the agent is a child of what was started, holding the
+    /// pipes; the events end when it does.
+    #[cfg(unix)]
+    #[test]
+    fn shutting_down_reaches_the_agent_under_its_launcher() {
+        let args = ["-c".to_string(), "sleep 30; true".to_string()];
+        for acp in [false, true] {
+            let spawn = if acp {
+                AgentClient::spawn_acp
+            } else {
+                AgentClient::spawn
+            };
+            let (client, rx) = spawn("/bin/sh", &args, std::path::Path::new("/"), &[]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            client.shutdown();
+            assert!(client.closed().load(Ordering::SeqCst));
+            let end = rx.recv_timeout(std::time::Duration::from_secs(5));
+            assert!(matches!(end, Ok(AgentEvent::Error { .. })), "{end:?}");
+        }
+    }
 
     #[test]
     fn pump_decodes_jsonl_stream() {

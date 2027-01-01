@@ -648,31 +648,7 @@ impl AppState {
                 }
                 std::fs::rename(&from, &to)
                     .map_err(|e| format!("could not move {} ({e})", from.display()))?;
-                // Open files move with their tabs; unsaved changes go along.
-                let moved: Vec<(u64, PathBuf, Option<String>)> =
-                    self.editor.buffers.with_untracked(|bs| {
-                        bs.iter()
-                            .filter_map(|b| {
-                                let p = b.file.path.as_deref()?;
-                                let rest = p.strip_prefix(&from).ok()?;
-                                let dest = if rest.as_os_str().is_empty() {
-                                    to.clone()
-                                } else {
-                                    to.join(rest)
-                                };
-                                let unsaved =
-                                    b.dirty.get_untracked().then(|| b.doc.text().to_string());
-                                Some((b.id, dest, unsaved))
-                            })
-                            .collect()
-                    });
-                for (id, dest, unsaved) in moved {
-                    if let Some(text) = unsaved {
-                        let _ = buffer::write(&dest, &text);
-                    }
-                    self.force_close(id);
-                    self.open_path(dest);
-                }
+                self.tabs_follow_move(&from, &to);
                 Ok(true)
             }
             FileOp::Delete {
@@ -710,7 +686,39 @@ impl AppState {
         }
     }
 
-    fn open_buffer_at(&self, path: &Path) -> Option<Buffer> {
+    /// Reopen the tabs of `from`, which has just moved to `to` (a file, or a
+    /// folder with files in it), where they are now. Unsaved changes go along.
+    pub(crate) fn tabs_follow_move(&self, from: &Path, to: &Path) {
+        let moved: Vec<(u64, PathBuf, Option<String>, String)> =
+            self.editor.buffers.with_untracked(|bs| {
+                bs.iter()
+                    .filter_map(|b| {
+                        let p = b.file.path.as_deref()?;
+                        let rest = p.strip_prefix(from).ok()?;
+                        let dest = if rest.as_os_str().is_empty() {
+                            to.to_path_buf()
+                        } else {
+                            to.join(rest)
+                        };
+                        let unsaved = b.dirty.get_untracked().then(|| b.doc.text().to_string());
+                        Some((b.id, dest, unsaved, b.encoding.get_untracked()))
+                    })
+                    .collect()
+            });
+        for (id, dest, unsaved, encoding) in moved {
+            if let Some(text) = unsaved {
+                if let Err(e) = buffer::write_with_encoding(&dest, &text, &encoding) {
+                    // Keep the tab: it has the only copy.
+                    Self::notify(&format!("Could not save {} ({e:#})", dest.display()));
+                    continue;
+                }
+            }
+            self.force_close(id);
+            self.open_path(dest);
+        }
+    }
+
+    pub(crate) fn open_buffer_at(&self, path: &Path) -> Option<Buffer> {
         self.editor.buffers.with_untracked(|bs| {
             bs.iter()
                 .find(|b| b.file.path.as_deref() == Some(path))
@@ -839,6 +847,7 @@ impl AppState {
         let Some(buf) = self.active_buffer() else {
             return;
         };
+        let asked_at = self.buffer_versions();
         let clients = self.lsp_all_for_active();
         let (Some(uri), Some(editor)) = (buf.uri.clone(), buf.editor.get_untracked()) else {
             return;
@@ -1003,6 +1012,7 @@ impl AppState {
                 Self::notify("No code actions here");
                 return;
             }
+            self.problems.code_actions_at.set(asked_at);
             self.problems.code_actions.set(local);
             self.problems.code_actions_open.set(true);
             return;
@@ -1012,6 +1022,7 @@ impl AppState {
             .by_file
             .with_untracked(|m| m.get(&uri).cloned().unwrap_or_default());
         let list_sig = self.problems.code_actions;
+        let at_sig = self.problems.code_actions_at;
         let open_sig = self.problems.code_actions_open;
         self.spawn_bg(
             move || {
@@ -1034,10 +1045,36 @@ impl AppState {
                     Self::notify("No code actions here");
                     return;
                 }
+                at_sig.set(asked_at);
                 list_sig.set(list);
                 open_sig.set(true);
             },
         );
+    }
+
+    /// Every open document's version, to compare with once an answer about
+    /// them comes back (see [`changed_since`](Self::changed_since)).
+    pub(crate) fn buffer_versions(&self) -> HashMap<String, i64> {
+        self.editor.buffers.with_untracked(|bs| {
+            bs.iter()
+                .filter_map(|b| Some((b.uri.clone()?, b.lsp_version.get_untracked())))
+                .collect()
+        })
+    }
+
+    /// The name of the first of `uris` whose open document has been edited
+    /// since `versions` were taken: edits made for it then no longer fit.
+    pub(crate) fn changed_since<'a>(
+        &self,
+        versions: &HashMap<String, i64>,
+        mut uris: impl Iterator<Item = &'a String>,
+    ) -> Option<String> {
+        let now = self.buffer_versions();
+        let changed = uris.find(
+            |u| matches!((versions.get(*u), now.get(*u)), (Some(then), Some(now)) if then != now),
+        )?;
+        let path = uri_to_path(changed);
+        Some(path.file_name()?.to_string_lossy().into_owned())
     }
 
     /// Apply the chosen code action: its edits if it carries them, otherwise run
@@ -1094,6 +1131,13 @@ impl AppState {
     fn run_code_action(&self, item: e_lsp::CodeActionItem) {
         if item.edits.is_empty() && item.file_ops.is_empty() && item.command.is_none() {
             Self::notify(&format!("`{}` had nothing to apply", item.title));
+            return;
+        }
+        let asked_at = self.problems.code_actions_at.get_untracked();
+        if let Some(name) = self.changed_since(&asked_at, item.edits.iter().map(|(u, _)| u)) {
+            Self::notify(&format!(
+                "Not applied: {name} has changed since the menu was made. Open it again."
+            ));
             return;
         }
         if !item.edits.is_empty() || !item.file_ops.is_empty() {

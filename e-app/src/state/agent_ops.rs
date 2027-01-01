@@ -159,12 +159,20 @@ impl AppState {
                     let _ = client.get_messages();
                 }
                 let queue = self.agent.events.get_untracked();
+                // What the agent before it had left to say isn't this chat's.
+                if let Ok(mut q) = queue.lock() {
+                    q.clear();
+                }
+                let closed = client.closed();
                 let wake = self.agent.wake_tx.get_untracked();
                 std::thread::Builder::new()
                     .name("e-agent-forward".into())
                     .spawn(move || {
                         while let Ok(ev) = rx.recv() {
                             if let Ok(mut q) = queue.lock() {
+                                if closed.load(std::sync::atomic::Ordering::SeqCst) {
+                                    break;
+                                }
                                 q.push_back(ev);
                             }
                             if wake.send(()).is_err() {
@@ -500,16 +508,15 @@ impl AppState {
         new_content: String,
         reply: std::sync::mpsc::Sender<serde_json::Value>,
     ) {
-        let old = self
-            .editor
-            .buffers
-            .with_untracked(|bs| {
-                bs.iter()
-                    .find(|b| b.file.path.as_deref() == Some(path.as_path()))
-                    .map(|b| b.doc.text().to_string())
-            })
-            .or_else(|| buffer::read_with_encoding(&path).map(|(s, _)| s).ok())
-            .unwrap_or_default();
+        // One card at a time: a second would be applied under the first one's
+        // hunks. It is compared with the file when its turn comes.
+        if self.agent.edit.with_untracked(Option::is_some) {
+            self.agent
+                .edits_waiting
+                .update(|q| q.push_back((path, new_content, reply)));
+            return;
+        }
+        let old = self.text_of(&path).unwrap_or_default();
         let segs: Vec<EditSeg> = e_core::diff::edit_segments(&old, &new_content)
             .into_iter()
             .map(|d| {
@@ -528,7 +535,38 @@ impl AppState {
             let _ = reply.send(serde_json::json!({"ok": true, "applied": 0, "note": "no changes"}));
             return;
         }
-        self.agent.edit.set(Some(AgentEdit { path, segs, reply }));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.agent.edit.set(Some(AgentEdit {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            path,
+            segs,
+            reply,
+        }));
+    }
+
+    /// Put the card away and bring up the next proposal waiting, if any.
+    pub(crate) fn agent_edit_done(&self) {
+        self.agent.edit.set(None);
+        // One that changes nothing is answered without a card.
+        while self.agent.edit.with_untracked(Option::is_none) {
+            let Some((path, content, reply)) = self
+                .agent
+                .edits_waiting
+                .try_update(|q| q.pop_front())
+                .flatten()
+            else {
+                return;
+            };
+            self.agent_propose_edit(path, content, reply);
+        }
+    }
+
+    /// The text of the file at `path`: its tab's, or the one on disk.
+    fn text_of(&self, path: &std::path::Path) -> Option<String> {
+        match self.open_buffer_at(path) {
+            Some(b) => Some(b.doc.text().to_string()),
+            None => buffer::read_with_encoding(path).map(|(s, _)| s).ok(),
+        }
     }
 
     /// Apply the accepted hunks of the current proposal.
@@ -536,13 +574,30 @@ impl AppState {
         let Some(edit) = self.agent.edit.get_untracked() else {
             return;
         };
-        self.agent.edit.set(None);
+        let answer = self.agent_edit_write(&edit);
+        let applied = answer["applied"].as_u64().unwrap_or(0);
+        let _ = edit.reply.send(answer);
+        self.agent_edit_done();
+        // In the autonomous TDD loop, a fix triggers another test run.
+        if self.tests.fix_loop.get_untracked() && applied > 0 {
+            self.run_tests();
+        }
+    }
+
+    /// Write the accepted hunks of `edit`; returns what to tell the agent.
+    fn agent_edit_write(&self, edit: &AgentEdit) -> serde_json::Value {
+        let failed = |error: String| serde_json::json!({"ok": false, "error": error});
+        let mut was = String::new();
         let mut out = String::new();
         let mut applied = 0u32;
         for seg in &edit.segs {
             match seg {
-                EditSeg::Equal(t) => out.push_str(t),
+                EditSeg::Equal(t) => {
+                    was.push_str(t);
+                    out.push_str(t);
+                }
                 EditSeg::Change { old, new, accepted } => {
+                    was.push_str(old);
                     if accepted.get_untracked() {
                         out.push_str(new);
                         applied += 1;
@@ -551,6 +606,15 @@ impl AppState {
                     }
                 }
             }
+        }
+        // The card has the whole file as it was; written over a file changed
+        // since, it would take those changes back.
+        if self.text_of(&edit.path).as_deref() != Some(was.as_str()) {
+            let name = edit.path.file_name().unwrap_or_default().to_string_lossy();
+            Self::notify(&format!(
+                "Not applied: {name} has changed since the agent proposed this"
+            ));
+            return failed("the file has changed since; read it again and propose anew".into());
         }
         // Apply to the open buffer (so undo works) or write to disk.
         let open = self.editor.buffers.with_untracked(|bs| {
@@ -563,23 +627,21 @@ impl AppState {
             let mut it = std::iter::once((Selection::region(0, len), out.as_str()));
             doc.edit(&mut it, EditType::InsertChars);
             dirty.set(true);
-        } else if !Self::write_or_notify(&edit.path, &out) {
-            // Don't tell the agent it succeeded when the file wasn't written.
-            let _ = edit
-                .reply
-                .send(serde_json::json!({"ok": false, "error": "could not write file"}));
-            return;
+        } else {
+            // As it was encoded: the hunks say nothing of the other lines.
+            let encoding = buffer::read_with_encoding(&edit.path).map(|(_, e)| e);
+            let written = encoding.and_then(|e| buffer::write_with_encoding(&edit.path, &out, &e));
+            if let Err(e) = written {
+                // Don't tell the agent it succeeded when the file wasn't written.
+                Self::notify(&format!("Could not write {}: {e:#}", edit.path.display()));
+                return failed(format!("could not write file: {e:#}"));
+            }
+            self.fs_rev.update(|r| *r += 1);
         }
-        let _ = edit
-            .reply
-            .send(serde_json::json!({"ok": true, "applied": applied}));
         self.agent_log_push(
             "propose_edit",
             format!("applied {applied} hunk(s) to {}", edit.path.display()),
         );
-        // In the autonomous TDD loop, a fix triggers another test run.
-        if self.tests.fix_loop.get_untracked() && applied > 0 {
-            self.run_tests();
-        }
+        serde_json::json!({"ok": true, "applied": applied})
     }
 }

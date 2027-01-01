@@ -244,10 +244,19 @@ impl DbConfig {
     pub fn key(&self) -> String {
         match self.engine.as_str() {
             "sqlite" => format!("sqlite:{}", self.path),
-            _ => format!(
-                "{}:{}@{}:{}/{}",
-                self.engine, self.username, self.host, self.port, self.database
-            ),
+            _ => {
+                let to = format!(
+                    "{}:{}@{}:{}/{}",
+                    self.engine, self.username, self.host, self.port, self.database
+                );
+                // Behind a tunnel the host is the server's own `127.0.0.1`,
+                // the same for staging as for production.
+                if self.use_ssh && !self.ssh_host.is_empty() {
+                    format!("{to} via {}:{}", self.ssh_host, self.ssh_port)
+                } else {
+                    to
+                }
+            }
         }
     }
 
@@ -2259,6 +2268,16 @@ pub fn execute_checked(
         }
         Backend::Postgres(m) => {
             let mut client = m.lock().unwrap_or_else(|e| e.into_inner());
+            // The console's session is this one too. Inside a transaction begun
+            // there, ours would be no more than its own statements, and our
+            // COMMIT would commit all of it.
+            if pg_in_transaction(&mut client) {
+                return Err(TxError::Failed(
+                    "The console has a transaction open on this connection. \
+                     End it with COMMIT or ROLLBACK, then submit again."
+                        .into(),
+                ));
+            }
             conn.sync_pg_session(&mut client)?;
             let mut tx = client.transaction().map_err(pg_err)?;
             let conflicts = run_checks("postgres", checks, |sql| {
@@ -2307,6 +2326,20 @@ pub fn execute_checked(
             Ok(0)
         }
     }
+}
+
+/// Whether the session is inside a transaction: then it began before this
+/// statement did, and a failed one refuses the question.
+fn pg_in_transaction(client: &mut postgres::Client) -> bool {
+    // As a simple query: the other kind starts its own transaction a message
+    // earlier, and the two times never agree.
+    let asked = client.simple_query("SELECT transaction_timestamp() = statement_timestamp()");
+    !asked.is_ok_and(|messages| {
+        messages.iter().any(|m| match m {
+            postgres::SimpleQueryMessage::Row(row) => row.get(0) == Some("t"),
+            _ => false,
+        })
+    })
 }
 
 /// A SQLite value as the grid shows it.
@@ -2367,7 +2400,7 @@ fn hex_cell(s: &str) -> Option<&str> {
 /// value as the bytes it stands for in MySQL and SQLite (`X'…'`) — where a
 /// string would be compared as its text and match nothing. PostgreSQL reads
 /// `'\x…'` as `bytea` itself.
-fn sql_value(engine: &str, v: &str) -> String {
+pub fn sql_value(engine: &str, v: &str) -> String {
     match (engine, hex_cell(v)) {
         ("postgres" | "postgresql" | "pgsql" | "clickhouse" | "ch", _) | (_, None) => {
             quote_literal(engine, v)
@@ -2586,8 +2619,23 @@ fn search_condition(engine: &str, column: &str, pattern: &str) -> String {
         "postgres" | "postgresql" | "pgsql" => format!("{col}::text ILIKE {pattern}"),
         // As text: its UUID (and other non-string) columns refuse ILIKE.
         "clickhouse" | "ch" => format!("toString({col}) ILIKE {pattern}"),
+        // The only one without an escape character of its own accord.
+        "sqlite" => format!("{col} LIKE {pattern} ESCAPE '\\'"),
         _ => format!("{col} LIKE {pattern}"),
     }
+}
+
+/// `text` for a `LIKE` pattern that finds it as it is written: `\\`, `%` and
+/// `_` escaped.
+pub(crate) fn like_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Whether a column type holds text (searchable with LIKE).
@@ -2624,7 +2672,7 @@ pub fn search_all(
         if text_cols.is_empty() {
             continue;
         }
-        let pattern = quote_literal(engine, &format!("%{needle}%"));
+        let pattern = quote_literal(engine, &format!("%{}%", like_escape(needle)));
         let conds: Vec<String> = text_cols
             .iter()
             .map(|c| search_condition(engine, &c.name, &pattern))
@@ -2655,11 +2703,7 @@ pub fn count_rows(
     let mut sql = format!("SELECT COUNT(*) FROM {}", quote_ident(engine, table));
     if let Some((col, val)) = filter {
         let cond = match val {
-            Some(v) => format!(
-                "{} = {}",
-                quote_ident(engine, col),
-                quote_literal(engine, v)
-            ),
+            Some(v) => format!("{} = {}", quote_ident(engine, col), sql_value(engine, v)),
             None => format!("{} IS NULL", quote_ident(engine, col)),
         };
         sql.push_str(&format!(" WHERE {cond}"));
@@ -2832,11 +2876,7 @@ pub fn rows_where(
     max: usize,
 ) -> Result<QueryResult, String> {
     let cond = match value {
-        Some(v) => format!(
-            "{} = {}",
-            quote_ident(engine, column),
-            quote_literal(engine, v)
-        ),
+        Some(v) => format!("{} = {}", quote_ident(engine, column), sql_value(engine, v)),
         None => format!("{} IS NULL", quote_ident(engine, column)),
     };
     let sql = format!(
@@ -2872,11 +2912,7 @@ pub fn browse_sql(
     let mut sql = format!("SELECT * FROM {}", quote_ident(engine, table));
     if let Some((col, val)) = filter {
         let cond = match val {
-            Some(v) => format!(
-                "{} = {}",
-                quote_ident(engine, col),
-                quote_literal(engine, v)
-            ),
+            Some(v) => format!("{} = {}", quote_ident(engine, col), sql_value(engine, v)),
             None => format!("{} IS NULL", quote_ident(engine, col)),
         };
         sql.push_str(&format!(" WHERE {cond}"));
@@ -2989,7 +3025,6 @@ pub fn split_statements(engine: &str, sql: &str) -> Vec<String> {
 /// Like [`split_statements`], but returns the byte range of each (trimmed,
 /// non-empty) statement in `sql` — used to run the statement under the cursor.
 pub fn split_statement_ranges(engine: &str, sql: &str) -> Vec<(usize, usize)> {
-    let opaque = classify::opaque(sql, classify::dialect_for(engine));
     let mut out = Vec::new();
     let push = |out: &mut Vec<(usize, usize)>, from: usize, to: usize| {
         let seg = &sql[from..to];
@@ -3001,12 +3036,9 @@ pub fn split_statement_ranges(engine: &str, sql: &str) -> Vec<(usize, usize)> {
         }
     };
     let mut seg_start = 0usize;
-    let mut k = 0;
-    for (b, c) in sql.bytes().enumerate() {
-        if c == b';' && !in_opaque(&opaque, &mut k, b) {
-            push(&mut out, seg_start, b);
-            seg_start = b + 1;
-        }
+    for end in classify::statement_ends(sql, classify::dialect_for(engine)) {
+        push(&mut out, seg_start, end);
+        seg_start = end + 1;
     }
     push(&mut out, seg_start, sql.len());
     out
@@ -3034,18 +3066,126 @@ fn url_encode(s: &str) -> String {
     out
 }
 
+/// Run one statement, over a connection of its own where the engine has more
+/// than one. Statements that belong together go through [`run_script`].
 pub fn query(conn: &Conn, sql: &str, max: usize) -> Result<QueryResult, String> {
     conn.guard(&[sql])?;
+    query_on(conn, &mut Link::open(conn)?, sql, max, &|| false)
+}
+
+/// What statements run after each other share, so that a `BEGIN` and a
+/// temporary table last from one to the next.
+enum Link {
+    Mysql(Box<mysql::PooledConn>),
+    Sqlite(rusqlite::Connection),
+    /// PostgreSQL has one session for it all; ClickHouse keeps nothing.
+    Shared,
+}
+
+impl Link {
+    fn open(conn: &Conn) -> Result<Link, String> {
+        Ok(match &conn.backend {
+            Backend::Mysql(pool) => {
+                Link::Mysql(Box::new(pool.get_conn().map_err(|e| e.to_string())?))
+            }
+            Backend::Sqlite(path) => Link::Sqlite(conn.sqlite(path)?),
+            Backend::Postgres(_) | Backend::Clickhouse { .. } => Link::Shared,
+        })
+    }
+}
+
+/// What a [`run_script`] should be told of, once it is over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScriptEnd {
+    /// Statements not run, because the one before them failed.
+    pub not_run: usize,
+    /// It left a transaction open, which has been rolled back.
+    pub rolled_back: bool,
+}
+
+/// Run `statements` in order over one connection, handing each result to
+/// `each`. It ends at the first that fails: the rest were written to follow
+/// it. `stopped` is asked before each, and they end there too.
+///
+/// A transaction still open at the end is rolled back (MySQL, SQLite), since
+/// its connection isn't kept. PostgreSQL's session is, and with it a
+/// transaction to go on with.
+pub fn run_script(
+    conn: &Conn,
+    statements: &[String],
+    max: usize,
+    stopped: &dyn Fn() -> bool,
+    mut each: impl FnMut(&str, Result<QueryResult, String>),
+) -> ScriptEnd {
+    let mut end = ScriptEnd::default();
+    let mut link = None;
+    let (mut open, mut autocommit) = (false, true);
+    for (i, sql) in statements.iter().enumerate() {
+        if stopped() {
+            break;
+        }
+        let res = conn.guard(&[sql]).and_then(|()| {
+            if link.is_none() {
+                link = Some(Link::open(conn)?);
+            }
+            match link.as_mut() {
+                Some(l) => query_on(conn, l, sql, max, stopped),
+                None => Err("not connected".into()),
+            }
+        });
+        let failed = res.is_err();
+        if !failed {
+            use classify::Tx;
+            match classify::mysql_tx(sql) {
+                Some(Tx::Begins) => open = true,
+                Some(Tx::Ends) => open = false,
+                Some(Tx::AutocommitOff) => autocommit = false,
+                Some(Tx::AutocommitOn) => (open, autocommit) = (false, true),
+                None => open |= !autocommit,
+            }
+        }
+        each(sql, res);
+        if failed {
+            end.not_run = statements.len() - i - 1;
+            break;
+        }
+    }
+    match &mut link {
+        Some(Link::Sqlite(c)) if !c.is_autocommit() => {
+            end.rolled_back = true;
+            let _ = c.execute_batch("ROLLBACK");
+        }
+        Some(Link::Mysql(c)) if open => {
+            use mysql::prelude::Queryable;
+            end.rolled_back = true;
+            let _ = c.query_drop("ROLLBACK");
+        }
+        _ => {}
+    }
+    end
+}
+
+fn query_on(
+    conn: &Conn,
+    link: &mut Link,
+    sql: &str,
+    max: usize,
+    stopped: &dyn Fn() -> bool,
+) -> Result<QueryResult, String> {
     let select = classify::returns_rows(sql);
     let start = Instant::now();
     match &conn.backend {
-        Backend::Mysql(pool) => {
+        Backend::Mysql(_) => {
             use mysql::prelude::Queryable;
-            let mut c = pool.get_conn().map_err(|e| e.to_string())?;
-            conn.sync_mysql_session(&mut c)?;
-            let _running = conn.mysql_running(&c);
-            if select {
-                let result = c.query_iter(sql).map_err(|e| e.to_string())?;
+            let Link::Mysql(c) = link else {
+                return Err("not connected".into());
+            };
+            conn.sync_mysql_session(c)?;
+            let _running = conn.mysql_running(c);
+            // The server says whether rows come back: a `CALL` may, and so
+            // does MariaDB's `INSERT … RETURNING`.
+            let result = c.query_iter(sql).map_err(|e| e.to_string())?;
+            if select || !result.columns().as_ref().is_empty() {
                 let columns: Vec<String> = result
                     .columns()
                     .as_ref()
@@ -3074,19 +3214,23 @@ pub fn query(conn: &Conn, sql: &str, max: usize) -> Result<QueryResult, String> 
                     ..Default::default()
                 })
             } else {
-                c.query_drop(sql).map_err(|e| e.to_string())?;
+                let affected = result.affected_rows();
+                drop(result);
                 Ok(QueryResult {
-                    rows_affected: Some(c.affected_rows()),
+                    rows_affected: Some(affected),
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     ..Default::default()
                 })
             }
         }
-        Backend::Sqlite(path) => {
-            let c = conn.sqlite(path)?;
-            let _running = conn.sqlite_running(&c);
-            if select {
-                let mut stmt = c.prepare(sql).map_err(|e| e.to_string())?;
+        Backend::Sqlite(_) => {
+            let Link::Sqlite(c) = link else {
+                return Err("not connected".into());
+            };
+            let _running = conn.sqlite_running(c);
+            let mut stmt = c.prepare(sql).map_err(|e| e.to_string())?;
+            // `INSERT … RETURNING` and `VALUES` hand back rows too.
+            if select || stmt.column_count() > 0 {
                 let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
                 let ncols = columns.len();
                 let mut rows = Vec::new();
@@ -3112,7 +3256,7 @@ pub fn query(conn: &Conn, sql: &str, max: usize) -> Result<QueryResult, String> 
                     ..Default::default()
                 })
             } else {
-                let affected = c.execute(sql, []).map_err(|e| e.to_string())?;
+                let affected = stmt.execute([]).map_err(|e| e.to_string())?;
                 Ok(QueryResult {
                     rows_affected: Some(affected as u64),
                     elapsed_ms: start.elapsed().as_millis() as u64,
@@ -3121,9 +3265,14 @@ pub fn query(conn: &Conn, sql: &str, max: usize) -> Result<QueryResult, String> 
             }
         }
         Backend::Postgres(m) => {
-            let mut client = m.lock().unwrap_or_else(|e| e.into_inner()); // recover a poisoned lock instead of crashing the app
-                                                                          // A ROLLBACK goes first: in a failed transaction the SET that
-                                                                          // syncs the session would itself fail.
+            // Recover a poisoned lock instead of crashing the app.
+            let mut client = m.lock().unwrap_or_else(|e| e.into_inner());
+            // Cancelled while it waited for the query before it.
+            if stopped() {
+                return Err("Cancelled before it ran".into());
+            }
+            // A ROLLBACK goes first: in a failed transaction the SET that
+            // syncs the session would itself fail.
             let rollback = classify::is_rollback(sql);
             if !rollback {
                 conn.sync_pg_session(&mut client)?;
@@ -3196,9 +3345,19 @@ fn backend_engine(conn: &Conn) -> &'static str {
     }
 }
 
+/// `sql` when it is a single statement. `EXPLAIN` in front of two explains
+/// the first and runs the second.
+fn one_statement<'a>(engine: &str, sql: &'a str) -> Result<&'a str, String> {
+    match split_statement_ranges(engine, sql).as_slice() {
+        [(s, e)] => Ok(&sql[*s..*e]),
+        [] => Err("There is no statement to explain".into()),
+        _ => Err("Explain takes one statement at a time".into()),
+    }
+}
+
 /// Run the engine's EXPLAIN on `sql` and return the plan as a result grid.
 pub fn explain(conn: &Conn, sql: &str) -> Result<QueryResult, String> {
-    let sql = sql.trim().trim_end_matches(';');
+    let sql = one_statement(backend_engine(conn), sql)?;
     let prefixed = match backend_engine(conn) {
         "sqlite" => format!("EXPLAIN QUERY PLAN {sql}"),
         _ => format!("EXPLAIN {sql}"),
@@ -3209,7 +3368,7 @@ pub fn explain(conn: &Conn, sql: &str) -> Result<QueryResult, String> {
 /// The plan for `sql` as a tree (DB-602), from the engine's structured
 /// plan: `None` where it gives none (ClickHouse) or it can't be read.
 pub fn explain_tree(conn: &Conn, sql: &str) -> Result<Option<PlanNode>, String> {
-    let sql = sql.trim().trim_end_matches(';');
+    let sql = one_statement(backend_engine(conn), sql)?;
     let first_cell = |r: QueryResult| r.rows.into_iter().next()?.into_iter().next()?;
     match backend_engine(conn) {
         "sqlite" => Ok(plan::from_sqlite(
@@ -5070,6 +5229,260 @@ mod tests {
             out.contains(":id::int") || out.contains("'O''x'::int"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_trigger_is_one_statement() {
+        let trigger = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN \
+                       UPDATE t SET n = CASE WHEN n > 1 THEN 2 ELSE 3 END; \
+                       DELETE FROM u; END";
+        for engine in ["sqlite", "mysql"] {
+            let sql = format!("SELECT 1; {trigger}; SELECT 2");
+            assert_eq!(
+                split_statements(engine, &sql),
+                ["SELECT 1", trigger, "SELECT 2"],
+                "{engine}"
+            );
+        }
+        let procedure = "CREATE DEFINER=`root`@`localhost` PROCEDURE p(n INT) BEGIN \
+                         IF n > 1 THEN SELECT 1; END IF; \
+                         CASE n WHEN 1 THEN SELECT 2; ELSE BEGIN END; END CASE; \
+                         WHILE n > 0 DO SET n = n - 1; END WHILE; END";
+        assert_eq!(
+            split_statements("mysql", &format!("{procedure}; CALL p(2)")),
+            [procedure, "CALL p(2)"]
+        );
+        // A transaction is not a body.
+        assert_eq!(split_statements("sqlite", "BEGIN; SELECT 1; END").len(), 3);
+    }
+
+    /// Run `sql` as the console does, on a new SQLite file or a server.
+    fn script(
+        conn: &Conn,
+        engine: &str,
+        sql: &str,
+    ) -> (Vec<Result<QueryResult, String>>, ScriptEnd) {
+        let mut out = Vec::new();
+        let end = run_script(
+            conn,
+            &split_statements(engine, sql),
+            100,
+            &|| false,
+            |_, r| out.push(r),
+        );
+        (out, end)
+    }
+
+    fn cell(conn: &Conn, sql: &str) -> Option<String> {
+        query(conn, sql, 10).unwrap().rows.first()?.first()?.clone()
+    }
+
+    fn script_keeps_its_transaction(conn: &Conn, engine: &str) {
+        let n = || cell(conn, "SELECT n FROM e_script");
+        let all_ok = |r: &[Result<QueryResult, String>]| {
+            for r in r {
+                assert!(r.is_ok(), "{r:?}");
+            }
+        };
+        let (r, _) = script(
+            conn,
+            engine,
+            "DROP TABLE IF EXISTS e_script; CREATE TABLE e_script (n INT); \
+             INSERT INTO e_script VALUES (1)",
+        );
+        all_ok(&r);
+        let (r, end) = script(conn, engine, "BEGIN; UPDATE e_script SET n = 2; ROLLBACK");
+        all_ok(&r);
+        assert_eq!((n().as_deref(), end), (Some("1"), ScriptEnd::default()));
+        let (r, _) = script(conn, engine, "BEGIN; UPDATE e_script SET n = 3; COMMIT");
+        all_ok(&r);
+        assert_eq!(n().as_deref(), Some("3"));
+        // Ends at the first error, and the open transaction with it.
+        let (r, end) = script(
+            conn,
+            engine,
+            "BEGIN; UPDATE e_script SET n = 4; SELECT nope FROM e_script; DELETE FROM e_script; COMMIT",
+        );
+        assert_eq!((r.len(), end.not_run), (3, 2));
+        if engine != "postgres" {
+            assert!(end.rolled_back);
+            assert_eq!(n().as_deref(), Some("3"));
+        }
+    }
+
+    fn sqlite_file(tag: &str) -> (Conn, PathBuf) {
+        let path = std::env::temp_dir().join(format!("e-db-{tag}-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        rusqlite::Connection::open(&path).unwrap();
+        let conn = connect(&DbConfig {
+            engine: "sqlite".into(),
+            path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        (conn, path)
+    }
+
+    #[test]
+    fn a_console_run_keeps_its_transaction() {
+        let (conn, path) = sqlite_file("script");
+        script_keeps_its_transaction(&conn, "sqlite");
+        // Cancelled before the second: it isn't run.
+        let asked = std::cell::Cell::new(0);
+        let mut ran = 0;
+        let two = ["SELECT 1".to_string(), "DELETE FROM e_script".to_string()];
+        let stopped = || asked.replace(asked.get() + 1) > 0;
+        run_script(&conn, &two, 10, &stopped, |_, _| ran += 1);
+        assert_eq!(ran, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_statement_that_returns_rows_shows_them() {
+        let (conn, path) = sqlite_file("returning");
+        query(&conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT)", 1).unwrap();
+        let r = query(&conn, "INSERT INTO t (n) VALUES ('a') RETURNING id", 10).unwrap();
+        assert_eq!(r.rows, [[Some("1".to_string())]]);
+        assert_eq!(cell(&conn, "VALUES (7)").as_deref(), Some("7"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn explain_takes_one_statement() {
+        let (conn, path) = sqlite_file("explain");
+        assert!(explain(&conn, "SELECT 1;").is_ok());
+        assert!(explain(&conn, "SELECT 1; SELECT 2").is_err());
+        assert!(explain_tree(&conn, "SELECT 1; SELECT 2").is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_search_finds_percent_and_backslash_as_written() {
+        let (conn, path) = sqlite_file("search");
+        for sql in [
+            "CREATE TABLE t (n TEXT)",
+            r"INSERT INTO t VALUES ('App\Models\User'), ('50% off'), ('a_b'), ('axb 50')",
+        ] {
+            query(&conn, sql, 1).unwrap();
+        }
+        for needle in [r"app\models", "50%", "a_b"] {
+            let hits = search_all(&conn, "sqlite", needle, 10, || false).unwrap();
+            assert_eq!(
+                hits.iter().map(|(_, r)| r.rows.len()).sum::<usize>(),
+                1,
+                "{needle}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_binary_key_is_matched_as_bytes() {
+        let (conn, path) = sqlite_file("binkey");
+        for sql in ["CREATE TABLE t (id BLOB)", "INSERT INTO t VALUES (X'0a0b')"] {
+            query(&conn, sql, 1).unwrap();
+        }
+        let id = Some(r"\x0a0b");
+        assert_eq!(count_rows(&conn, "sqlite", "t", Some(("id", id))), Ok(1));
+        assert_eq!(
+            rows_where(&conn, "sqlite", "t", "id", id, 9)
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn two_tunnels_are_two_connections() {
+        let via = |host: &str| DbConfig {
+            engine: "mysql".into(),
+            host: "127.0.0.1".into(),
+            use_ssh: !host.is_empty(),
+            ssh_host: host.into(),
+            ..Default::default()
+        };
+        assert_ne!(via("staging").key(), via("production").key());
+        assert!(!via("").key().contains("via"));
+    }
+
+    fn live(engine: &str, port: &str, user: &str) -> Option<Conn> {
+        let port = std::env::var(port).ok()?;
+        Some(
+            connect(&DbConfig {
+                engine: engine.into(),
+                host: "127.0.0.1".into(),
+                port: port.parse().unwrap(),
+                username: user.into(),
+                password: std::env::var("E_DB_PASSWORD").unwrap_or_default(),
+                database: std::env::var("E_DB_NAME").unwrap_or_default(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    }
+
+    /// `--ignored`, with `E_MYSQL_SCRATCH_PORT` (root, `E_DB_PASSWORD`, a
+    /// scratch database `E_DB_NAME`).
+    #[test]
+    #[ignore]
+    fn mysql_console_runs_keep_their_transaction() {
+        let Some(conn) = live("mysql", "E_MYSQL_SCRATCH_PORT", "root") else {
+            return;
+        };
+        script_keeps_its_transaction(&conn, "mysql");
+        let (r, end) = script(
+            &conn,
+            "mysql",
+            "DROP PROCEDURE IF EXISTS e_p; CREATE PROCEDURE e_p() BEGIN SELECT 5; SELECT 6; END; \
+             CALL e_p(); SET autocommit = 0; UPDATE e_script SET n = 9",
+        );
+        assert_eq!(r[2].as_ref().unwrap().rows, [[Some("5".to_string())]]);
+        assert!(end.rolled_back);
+        assert_eq!(cell(&conn, "SELECT n FROM e_script").as_deref(), Some("3"));
+        assert!(explain(&conn, "SELECT 1; DELETE FROM e_script").is_err());
+        query(&conn, r"INSERT INTO e_script VALUES (1)", 1).unwrap();
+        let hits = search_all(&conn, "mysql", r"nope\%", 10, || false).unwrap();
+        assert!(hits.is_empty());
+    }
+
+    /// `--ignored`, with `E_PG_PORT` (postgres, `E_DB_PASSWORD`): a Submit
+    /// leaves the console's transaction alone, and a write still waiting
+    /// when Cancel comes isn't run.
+    #[test]
+    #[ignore]
+    fn postgres_console_transaction_is_its_own() {
+        let Some(conn) = live("postgres", "E_PG_PORT", "postgres") else {
+            return;
+        };
+        script_keeps_its_transaction(&conn, "postgres");
+        let submit = ["UPDATE e_script SET n = 50".to_string()];
+        assert!(
+            execute_transaction(&conn, &submit).is_err(),
+            "failed transaction"
+        );
+        query(&conn, "ROLLBACK", 1).unwrap();
+        query(&conn, "BEGIN", 1).unwrap();
+        query(&conn, "UPDATE e_script SET n = 40", 1).unwrap();
+        assert!(execute_transaction(&conn, &submit).is_err());
+        query(&conn, "ROLLBACK", 1).unwrap();
+        assert_eq!(cell(&conn, "SELECT n FROM e_script").as_deref(), Some("3"));
+        assert_eq!(execute_transaction(&conn, &submit), Ok(1));
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| query(&conn, "SELECT pg_sleep(1)", 1));
+            std::thread::sleep(Duration::from_millis(200));
+            let waiting = s.spawn(|| {
+                let sql = ["DELETE FROM e_script".to_string()];
+                run_script(&conn, &sql, 1, &|| stop.load(Ordering::SeqCst), |_, _| {})
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            stop.store(true, Ordering::SeqCst);
+            waiting.join().unwrap();
+        });
+        assert_eq!(cell(&conn, "SELECT n FROM e_script").as_deref(), Some("50"));
     }
 
     #[test]

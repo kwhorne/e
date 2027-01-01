@@ -24,6 +24,29 @@ pub(crate) const DB_PAGE: usize = 200;
 /// Result of connecting: the live connection plus its table and view names.
 type ConnectResult = Result<(Arc<e_db::Conn>, Vec<String>, Vec<String>), String>;
 
+/// Each statement of a console run with what came of it.
+type ConsoleResults = Vec<(String, Result<e_db::QueryResult, String>)>;
+
+/// What to say of how a console run ended, beyond its results.
+fn script_end_notice(end: e_db::ScriptEnd) -> Option<String> {
+    let mut parts = Vec::new();
+    if end.not_run > 0 {
+        parts.push(format!(
+            "Stopped at the error: {} statement{} after it not run.",
+            end.not_run,
+            if end.not_run == 1 { "" } else { "s" }
+        ));
+    }
+    if end.rolled_back {
+        parts.push(
+            "The transaction was still open at the end and was rolled back. \
+             Run it together with its COMMIT."
+                .to_string(),
+        );
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 impl AppState {
     // ---- Database panel ------------------------------------------------
 
@@ -918,6 +941,14 @@ impl AppState {
         if result.columns.is_empty() {
             return;
         }
+        if fmt == crate::db_export::Format::SqlInserts {
+            if let Some(column) = crate::db_export::column_without_values(&result) {
+                Self::notify(&format!(
+                    "No INSERTs: {column} holds binary data that isn't loaded in full"
+                ));
+                return;
+            }
+        }
         let table = self
             .db
             .result_table
@@ -1502,7 +1533,8 @@ impl AppState {
                     std::fs::read(&file)
                         .map_err(|e| e.to_string())
                         .map(|bytes| {
-                            let text = String::from_utf8_lossy(&bytes);
+                            // Excel still writes plain CSV in the old encoding.
+                            let (text, _) = e_core::buffer::decode(&bytes);
                             let delimiter = crate::db_import::sniff_delimiter(&text);
                             (
                                 delimiter,
@@ -1621,6 +1653,14 @@ impl AppState {
         };
         if result.columns.is_empty() {
             return;
+        }
+        if fmt == crate::db_export::Format::SqlInserts {
+            if let Some(column) = crate::db_export::column_without_values(&result) {
+                Self::notify(&format!(
+                    "No INSERTs: {column} holds binary data that isn't loaded in full"
+                ));
+                return;
+            }
         }
         let table = self
             .db
@@ -1908,50 +1948,60 @@ impl AppState {
         let key = entry.key();
         let send = create_ext_action(self.cx, {
             let state = *self;
-            move |results: Vec<(String, Result<e_db::QueryResult, String>)>| {
+            move |(results, end): (ConsoleResults, e_db::ScriptEnd)| {
                 // Discard if cancelled or superseded by a newer run.
                 if state.db.run_gen.get_untracked() != gen {
                     return;
                 }
+                let failed = results.iter().position(|(_, r)| r.is_err());
                 state.db_build_console_tabs(key.clone(), results);
+                // The rows of the ones before it are still a click away.
+                if let Some(i) = failed.filter(|_| end.not_run > 0) {
+                    let first = state
+                        .db
+                        .result_tabs
+                        .with_untracked(|t| t.iter().filter(|t| t.pinned).count());
+                    state.db_activate_tab(first + i);
+                }
+                if let Some(text) = script_end_notice(end) {
+                    Self::notify(&text);
+                }
             }
         });
         std::thread::spawn(move || {
             let mut out = Vec::with_capacity(statements.len());
-            for stmt in &statements {
-                // After Cancel the statements left aren't run: the one that
-                // was running has been stopped, and the rest would go on
-                // unseen (their results are dropped).
-                if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
-                let res = e_db::query(&conn, stmt, e_db::MAX_ROWS);
-                if let Some(hp) = &history_path {
-                    let (rows, dur, ok, err) = match &res {
-                        Ok(r) => (
-                            r.rows_affected
-                                .map(|n| n as i64)
-                                .or(Some(r.rows.len() as i64)),
-                            r.elapsed_ms as i64,
-                            true,
-                            None,
-                        ),
-                        Err(e) => (None, 0, false, Some(e.clone())),
-                    };
-                    let _ = e_db::history::record(
-                        hp,
-                        &project,
-                        &conn_label,
-                        stmt,
-                        rows,
-                        dur,
-                        ok,
-                        err.as_deref(),
-                    );
-                }
-                out.push((stmt.clone(), res));
-            }
-            send(out);
+            // After Cancel the statements left aren't run: the one that was
+            // running has been stopped, and the rest would go on unseen
+            // (their results are dropped).
+            let stopped = || stop.load(std::sync::atomic::Ordering::SeqCst);
+            let end =
+                e_db::run_script(&conn, &statements, e_db::MAX_ROWS, &stopped, |stmt, res| {
+                    if let Some(hp) = &history_path {
+                        let (rows, dur, ok, err) = match &res {
+                            Ok(r) => (
+                                r.rows_affected
+                                    .map(|n| n as i64)
+                                    .or(Some(r.rows.len() as i64)),
+                                r.elapsed_ms as i64,
+                                true,
+                                None,
+                            ),
+                            Err(e) => (None, 0, false, Some(e.clone())),
+                        };
+                        let _ = e_db::history::record(
+                            hp,
+                            &project,
+                            &conn_label,
+                            stmt,
+                            rows,
+                            dur,
+                            ok,
+                            err.as_deref(),
+                        );
+                    }
+                    out.push((stmt.to_string(), res));
+                });
+            send((out, end));
         });
     }
 
@@ -2383,7 +2433,7 @@ impl AppState {
         let Some(c) = self.db.consent.get_untracked() else {
             return;
         };
-        self.db.consent.set(None);
+        self.db_next_consent();
         std::thread::spawn(move || {
             let resp = match e_db::query(&c.conn, &c.sql, e_db::MAX_ROWS) {
                 Ok(r) => serde_json::json!({
@@ -2400,10 +2450,15 @@ impl AppState {
         });
     }
 
+    fn db_next_consent(&self) {
+        let next = self.db.consents_waiting.try_update(|q| q.pop_front());
+        self.db.consent.set(next.flatten());
+    }
+
     /// The user rejected an agent-proposed query.
     pub fn db_consent_deny(&self) {
         if let Some(c) = self.db.consent.get_untracked() {
-            self.db.consent.set(None);
+            self.db_next_consent();
             let _ = c
                 .reply
                 .send(serde_json::json!({"ok": false, "error": "denied by user"}));
@@ -3161,7 +3216,7 @@ impl AppState {
                         "SELECT COUNT(*) FROM {} WHERE {} = {}",
                         e_db::quote_ident(&engine, &child),
                         e_db::quote_ident(&engine, &col),
-                        e_db::quote_literal(&engine, &pk_val_for_count)
+                        e_db::sql_value(&engine, &pk_val_for_count)
                     );
                     let n = e_db::query(&conn, &sql, 1)
                         .ok()

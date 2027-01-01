@@ -417,6 +417,14 @@ pub fn start(state: AppState) {
 #[cfg(not(unix))]
 pub fn start(_state: AppState) {}
 
+/// How long to wait for the answer to `method`: without end for what the user
+/// has to allow first.
+#[cfg(unix)]
+fn patience(method: &str) -> Option<Duration> {
+    let asks = matches!(method, "propose_edit" | "db_query" | "run" | "tinker");
+    (!asks).then_some(Duration::from_secs(300))
+}
+
 #[cfg(unix)]
 fn handle_conn(
     stream: std::os::unix::net::UnixStream,
@@ -436,6 +444,7 @@ fn handle_conn(
         }
         let value: Value = serde_json::from_str(&line)
             .unwrap_or_else(|_| json!({"method": "", "error": "bad json"}));
+        let method = value["method"].as_str().unwrap_or("").to_string();
         let (tx, rx) = mpsc::channel();
         if let Ok(mut q) = pending.lock() {
             q.push_back((value, tx));
@@ -443,9 +452,13 @@ fn handle_conn(
         let _ = wake_tx.send(counter.fetch_add(1, Ordering::Relaxed));
         // Generous timeout: some methods (running tests, LSP, DB schema) take a
         // while. Interactive queries reply near-instantly.
-        let resp = rx
-            .recv_timeout(Duration::from_secs(300))
-            .unwrap_or_else(|_| json!({"ok": false, "error": "editor did not respond"}));
+        // One that asks the user waits for as long as they take: told that
+        // nothing came of it, an agent asks again, and both are still run.
+        let resp = match patience(&method) {
+            Some(limit) => rx.recv_timeout(limit).ok(),
+            None => rx.recv().ok(),
+        }
+        .unwrap_or_else(|| json!({"ok": false, "error": "editor did not respond"}));
         if writeln!(writer, "{resp}").is_err() {
             break;
         }
@@ -847,6 +860,13 @@ fn dispatch(state: AppState, req: &Value, reply: Sender<Value>) {
                     _ => state.run_consent_deny(),
                 }
                 json!({"ok": true})
+            } else if state.agent.edit.with_untracked(Option::is_some) {
+                if confirm {
+                    state.agent_edit_apply();
+                } else {
+                    state.agent_edit_cancel();
+                }
+                json!({"ok": true})
             } else if state.rename.plan.with_untracked(Option::is_some) {
                 if confirm {
                     state.confirm_rename();
@@ -1016,13 +1036,19 @@ fn dispatch(state: AppState, req: &Value, reply: Sender<Value>) {
             };
             // Ask the user before touching their database, saying which
             // environment it is.
-            state.db.consent.set(Some(crate::state::DbConsent {
+            let asked = crate::state::DbConsent {
                 sql,
                 db_name: entry.config.display_name(),
                 env: entry.config.environment(),
                 conn,
                 reply,
-            }));
+            };
+            // After the one being looked at, never in its place.
+            if state.db.consent.with_untracked(Option::is_some) {
+                state.db.consents_waiting.update(|q| q.push_back(asked));
+            } else {
+                state.db.consent.set(Some(asked));
+            }
             return;
         }
 

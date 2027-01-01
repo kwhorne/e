@@ -102,7 +102,7 @@ pub fn search(
     needle: &str,
     limit: usize,
 ) -> Result<Vec<HistoryEntry>, String> {
-    let like = format!("%{}%", needle.replace('%', "\\%").replace('_', "\\_"));
+    let like = format!("%{}%", crate::like_escape(needle));
     query_entries(
         path,
         "SELECT id, ts, project, connection, sql, rows, duration_ms, ok, error

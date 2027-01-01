@@ -567,7 +567,8 @@ pub fn session_options(result: &Value) -> Vec<(SessionOption, Via)> {
 enum Pending {
     Initialize,
     NewSession,
-    Prompt,
+    /// A prompt to this session.
+    Prompt(String),
     /// Option `id` set; `was` its value before, to go back to if refused.
     SetOption {
         id: String,
@@ -580,6 +581,9 @@ struct State {
     next_id: u64,
     pending: HashMap<u64, Pending>,
     session: Option<String>,
+    /// Sessions left for a new one. They may still be finishing: what they
+    /// say belongs to no chat any more.
+    left: Vec<String>,
     /// A prompt is being answered.
     busy: bool,
     /// Prompts waiting for the agent: sent while it worked, or before the
@@ -656,7 +660,18 @@ impl Acp {
         );
     }
 
+    /// Open a new session, leaving the one there is: its turn is stopped, and
+    /// prompts wait for the new one.
     pub(crate) fn new_session(&self) {
+        if self.state.lock().expect("acp state").session.is_some() {
+            self.cancel();
+            // What the old turn had begun to say ends with it.
+            self.translator.lock().expect("acp translator").finish();
+            let mut st = self.state.lock().expect("acp state");
+            let old = st.session.take();
+            st.left.extend(old);
+            st.busy = false;
+        }
         self.request(
             "session/new",
             json!({"cwd": self.cwd, "mcpServers": []}),
@@ -703,7 +718,7 @@ impl Acp {
         self.request(
             "session/prompt",
             json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
-            Pending::Prompt,
+            Pending::Prompt(session),
         );
     }
 
@@ -833,6 +848,18 @@ impl Acp {
         }
     }
 
+    fn has_left(&self, session: &str) -> bool {
+        let st = self.state.lock().expect("acp state");
+        st.left.iter().any(|s| s == session)
+    }
+
+    /// Whether `msg` is about a session left for a new one.
+    fn is_from_left(&self, msg: &Value) -> bool {
+        msg.pointer("/params/sessionId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| self.has_left(s))
+    }
+
     /// Handle one line from the agent.
     pub(crate) fn receive(&self, line: &str) {
         let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
@@ -877,6 +904,11 @@ impl Acp {
                                 .to_string();
                             {
                                 let mut st = self.state.lock().expect("acp state");
+                                // Asked for another since: that one counts.
+                                if st.pending.values().any(|p| *p == Pending::NewSession) {
+                                    st.left.push(sid);
+                                    return;
+                                }
                                 st.session = Some(sid.clone());
                                 st.options =
                                     msg.get("result").map(session_options).unwrap_or_default();
@@ -889,7 +921,8 @@ impl Acp {
                             self.next();
                         }
                     },
-                    Some(Pending::Prompt) => {
+                    Some(Pending::Prompt(session)) if self.has_left(&session) => {}
+                    Some(Pending::Prompt(_)) => {
                         for ev in self.translator.lock().expect("acp translator").finish() {
                             self.emit(ev);
                         }
@@ -951,6 +984,10 @@ impl Acp {
                     let params = msg.get("params").cloned().unwrap_or(Value::Null);
                     let (title, choices) = permission(&params);
                     let request_id = id.to_string();
+                    if self.is_from_left(&msg) {
+                        self.write(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "cancelled"}}}));
+                        return;
+                    }
                     self.state
                         .lock()
                         .expect("acp state")
@@ -974,7 +1011,7 @@ impl Acp {
                 }
             }
             // A notification.
-            (Some("session/update"), None) => {
+            (Some("session/update"), None) if !self.is_from_left(&msg) => {
                 if let Some(u) = msg.pointer("/params/update") {
                     if matches!(
                         u.get("sessionUpdate").and_then(Value::as_str),
@@ -1309,6 +1346,50 @@ mod tests {
         result["sessionId"] = json!("s1");
         acp.receive(&json!({"jsonrpc": "2.0", "id": new[0]["id"], "result": result}).to_string());
         (acp, wire, rx)
+    }
+
+    #[test]
+    fn a_new_session_leaves_the_old_one_behind() {
+        let (acp, wire, rx) = opened(json!({}));
+        acp.prompt("long job");
+        let old = wire.sent();
+        let _ = rx.try_iter().count();
+        acp.new_session();
+        let sent = wire.sent();
+        assert_eq!(sent[0]["method"], "session/cancel");
+        assert_eq!(sent[1]["method"], "session/new");
+        // Not to the old session, which would answer with all it knows.
+        acp.prompt("hi");
+        assert!(wire.sent().is_empty());
+        let late = |id: Option<u64>, body: Value| {
+            let mut msg = json!({"jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": "s1", "update": body}});
+            if let Some(id) = id {
+                msg["id"] = json!(id);
+                msg["method"] = json!("session/request_permission");
+            }
+            acp.receive(&msg.to_string());
+        };
+        let _ = rx.try_iter().count();
+        late(
+            None,
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "old"}}),
+        );
+        late(Some(7), json!({}));
+        acp.receive(
+            &json!({"jsonrpc": "2.0", "id": old[0]["id"], "result": {"stopReason": "cancelled"}})
+                .to_string(),
+        );
+        assert_eq!(rx.try_iter().count(), 0);
+        assert_eq!(wire.sent()[0]["result"]["outcome"]["outcome"], "cancelled");
+        // The new one takes up what waited, and is heard.
+        acp.receive(
+            &json!({"jsonrpc": "2.0", "id": sent[1]["id"], "result": {"sessionId": "s2"}})
+                .to_string(),
+        );
+        let prompt = wire.sent();
+        assert_eq!(prompt[0]["method"], "session/prompt");
+        assert_eq!(prompt[0]["params"]["sessionId"], "s2");
     }
 
     fn last_options(rx: &crossbeam_channel::Receiver<AgentEvent>) -> Option<Vec<SessionOption>> {

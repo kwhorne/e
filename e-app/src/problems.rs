@@ -184,6 +184,8 @@ pub struct Problems {
     /// LSP code actions (quick fixes / refactors) offered at the cursor, and
     /// whether the picker is open.
     pub code_actions: floem::reactive::RwSignal<Vec<e_lsp::CodeActionItem>>,
+    /// The open documents' versions when those were asked for.
+    pub code_actions_at: floem::reactive::RwSignal<std::collections::HashMap<String, i64>>,
     pub code_actions_open: floem::reactive::RwSignal<bool>,
     /// Agents waiting for fresh diagnostics on a file they just wrote.
     pub waiters: floem::reactive::RwSignal<Vec<crate::state::DiagWaiter>>,

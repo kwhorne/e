@@ -127,13 +127,15 @@ pub fn read_with_encoding(path: &Path) -> Result<(String, String)> {
 pub fn decode(bytes: &[u8]) -> (String, String) {
     // Honour a byte-order mark if present (`decode` strips it).
     if let Some((enc, _)) = encoding_rs::Encoding::for_bom(bytes) {
-        let (text, _, _) = enc.decode(bytes);
-        let label = if enc == encoding_rs::UTF_8 {
-            UTF8_BOM.to_string()
-        } else {
-            enc.name().to_string()
-        };
-        return (text.into_owned(), label);
+        let (text, _, broken) = enc.decode(bytes);
+        if enc != encoding_rs::UTF_8 {
+            return (text.into_owned(), enc.name().to_string());
+        }
+        // Marked as UTF-8 but not all of it is: read byte for byte below, or
+        // saving would write the replacement characters over what was there.
+        if !broken {
+            return (text.into_owned(), UTF8_BOM.to_string());
+        }
     }
     // Plain UTF-8?
     if let Ok(s) = std::str::from_utf8(bytes) {
@@ -141,7 +143,7 @@ pub fn decode(bytes: &[u8]) -> (String, String) {
     }
     // Fall back to Windows-1252, which maps every byte.
     let enc = encoding_rs::WINDOWS_1252;
-    let (text, _, _) = enc.decode(bytes);
+    let (text, _) = enc.decode_without_bom_handling(bytes);
     (text.into_owned(), enc.name().to_string())
 }
 
@@ -320,6 +322,18 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_marked_file_with_a_stray_byte_survives_a_save() {
+        for bytes in [
+            &b"\xEF\xBB\xBFBl\xE5b\xE6r\n"[..],
+            b"\xEF\xBB\xBFfine \xC3\xA5\n",
+            b"Bl\xE5b\xE6r\n",
+        ] {
+            let (text, encoding) = decode(bytes);
+            assert_eq!(encode(&text, &encoding).unwrap(), bytes, "{encoding}");
+        }
+    }
+
     #[test]
     fn a_private_file_is_its_owners_alone() {
         use std::os::unix::fs::PermissionsExt;

@@ -274,11 +274,11 @@ pub fn checkout_new(root: &Path, branch: &str) -> Result<(), String> {
 }
 
 pub fn stage(root: &Path, path: &str) -> Result<(), String> {
-    run_git(root, &["add", "--", path])
+    run_git(root, &["add", "--", &literal(path)])
 }
 
 pub fn unstage(root: &Path, path: &str) -> Result<(), String> {
-    run_git(root, &["reset", "-q", "HEAD", "--", path])
+    run_git(root, &["reset", "-q", "HEAD", "--", &literal(path)])
 }
 
 pub fn stage_all(root: &Path) -> Result<(), String> {
@@ -434,7 +434,35 @@ pub fn pull(root: &Path) -> Result<(), String> {
 /// back to what is staged, or to HEAD. Not for an untracked file, which git
 /// has no copy of — that one is deleted instead (see the app's discard).
 pub fn discard(root: &Path, path: &str) -> Result<(), String> {
-    run_git(root, &["checkout", "--", path])
+    run_git(root, &["checkout", "--", &literal(path)])
+}
+
+/// Put `path` back as it is in `base`, in the index as well; a file that
+/// `base` doesn't have is taken out of the index and left where it is.
+/// Returns whether `base` had it.
+pub fn restore_from(root: &Path, base: &str, path: &str) -> Result<bool, String> {
+    if entry_in(root, base, path).is_some() {
+        run_git(root, &["checkout", base, "--", &literal(path)])?;
+        return Ok(true);
+    }
+    run_git(
+        root,
+        &[
+            "rm",
+            "-q",
+            "--cached",
+            "--ignore-unmatch",
+            "--",
+            &literal(path),
+        ],
+    )?;
+    Ok(false)
+}
+
+/// `path` as a pathspec that means that file only. Git reads `[id].vue` as a
+/// pattern, which `i.vue` and `d.vue` match as well.
+fn literal(path: &str) -> String {
+    format!(":(literal){path}")
 }
 
 /// Recent commits: `(short hash, author, relative time, summary)`.
@@ -568,7 +596,10 @@ pub fn head_text(path: &Path) -> Option<String> {
         .output()
         .ok()?;
     if output.status.success() {
-        String::from_utf8(output.stdout).ok()
+        // Without a byte-order mark, as the editor has the text.
+        String::from_utf8(output.stdout)
+            .ok()
+            .map(|t| t.strip_prefix('\u{feff}').map(String::from).unwrap_or(t))
     } else {
         None
     }
@@ -786,6 +817,12 @@ pub fn stage_text(path: &Path, text: &str) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("no file name")?;
+    // The editor's text has no byte-order mark; a file with one keeps it.
+    let marked = index_text(path).is_some_and(|t| t.starts_with('\u{feff}'));
+    let text = match marked && !text.starts_with('\u{feff}') {
+        true => std::borrow::Cow::Owned(format!("\u{feff}{text}")),
+        false => std::borrow::Cow::Borrowed(text),
+    };
     // The index's paths are from the repository's top, whatever directory
     // git runs in: `app/Models/Order.php`, not `Order.php`.
     let top = PathBuf::from(git_out(dir, &["rev-parse", "--show-toplevel"])?);
@@ -890,7 +927,7 @@ pub fn commit_paths(root: &Path, paths: &[String], message: &str) -> Result<(), 
     }
     for p in paths {
         // `--` guards paths that look like flags; `-A` also stages deletions.
-        run_git(root, &["add", "-A", "--", p])?;
+        run_git(root, &["add", "-A", "--", &literal(p)])?;
     }
     run_git(root, &["commit", "-m", message])
 }
@@ -961,9 +998,10 @@ pub fn diff_since(root: &Path, head: &str) -> Result<String, String> {
 /// (uses `git stash create`, which does not touch the working tree).
 pub fn checkpoint(root: &Path) -> Result<Checkpoint, String> {
     let head = git_out(root, &["rev-parse", "HEAD"])?;
-    let stash = git_out(root, &["stash", "create"])
-        .ok()
-        .filter(|s| !s.is_empty());
+    // Nothing to stash is an answer; a failure is not that answer. Git can't
+    // stash in the middle of a merge, and a restore that took the tree for
+    // clean would throw away what is in it.
+    let stash = Some(git_out(root, &["stash", "create"])?).filter(|s| !s.is_empty());
     Ok(Checkpoint {
         head,
         stash,
@@ -1552,6 +1590,74 @@ c
         assert!(d.contains("new file mode"), "{d}");
         assert!(d.contains("+// new"), "{d}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nuxt's and Next's file names are patterns to git.
+    #[test]
+    fn a_name_with_brackets_is_only_that_file() {
+        use super::{discard, restore_from, stage, unstage};
+        let dir = init_repo("brackets");
+        let all = ["pages/[id].vue", "pages/i.vue", "pages/d.vue"];
+        std::fs::create_dir_all(dir.join("pages")).unwrap();
+        let write = |text: &str| all.map(|f| std::fs::write(dir.join(f), text).unwrap());
+        let read = || all.map(|f| std::fs::read_to_string(dir.join(f)).unwrap());
+        write("old");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        write("mine");
+        discard(&dir, all[0]).unwrap();
+        assert_eq!(read(), ["old", "mine", "mine"]);
+        write("mine");
+        let staged = || super::git_out(&dir, &["diff", "--cached", "--name-only"]).unwrap();
+        stage(&dir, all[0]).unwrap();
+        assert_eq!(staged(), all[0]);
+        unstage(&dir, all[0]).unwrap();
+        assert_eq!(staged(), "");
+        // Back to HEAD even when it was staged, which `discard` stops at.
+        stage(&dir, all[0]).unwrap();
+        assert_eq!(restore_from(&dir, "HEAD", all[0]), Ok(true));
+        assert_eq!(read(), ["old", "mine", "mine"]);
+        // A new file leaves the index and stays on disk.
+        std::fs::write(dir.join("new.txt"), "n").unwrap();
+        stage(&dir, "new.txt").unwrap();
+        assert_eq!(restore_from(&dir, "HEAD", "new.txt"), Ok(false));
+        assert_eq!(staged(), "");
+        assert!(dir.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A merge half done can't be stashed, so there is no way back to it.
+    #[test]
+    fn no_checkpoint_in_the_middle_of_a_merge() {
+        let dir = init_repo("merge");
+        let write = |t: &str| std::fs::write(dir.join("a.txt"), t).unwrap();
+        write("o");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "o"]);
+        git(&dir, &["checkout", "-q", "-b", "other"]);
+        write("b");
+        git(&dir, &["commit", "-q", "-am", "b"]);
+        git(&dir, &["checkout", "-q", "-"]);
+        write("a");
+        git(&dir, &["commit", "-q", "-am", "a"]);
+        assert!(super::run_git(&dir, &["merge", "other"]).is_err());
+        write("resolved");
+        assert!(checkpoint(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_a_change_and_survives_staging() {
+        use super::{head_text, index_text, stage_text};
+        let dir = init_repo("bom");
+        let file = dir.join("a.php");
+        std::fs::write(&file, "\u{feff}one\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        assert_eq!(head_text(&file).as_deref(), Some("one\n"));
+        stage_text(&file, "two\n").unwrap();
+        assert_eq!(index_text(&file).as_deref(), Some("\u{feff}two\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

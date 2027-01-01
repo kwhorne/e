@@ -194,6 +194,10 @@ after **⟳** or a reconnect. SQL inside PHP strings completes the same way.
   click one to load it back into the console.
 - Long queries show a **✕ Cancel** while running. In a run of several
   statements, Cancel stops the one running and runs none of the rest.
+- A run is **one connection**, from its first statement to its last, and stops
+  at the first that fails. Run a transaction whole, with its `COMMIT` or
+  `ROLLBACK`: on MySQL and SQLite one still open at the end is rolled back, and
+  `e` says so. PostgreSQL keeps the session, so there it stays open.
 - Export or copy the result in any of the formats above.
 
 ## Environments & safety

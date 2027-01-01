@@ -27,6 +27,10 @@ fn code_block(text: String, color: Color, bg: Color) -> impl IntoView {
     })
 }
 
+/// A hunk to draw: its proposal and place in it, the old text, the new, and
+/// whether it is accepted.
+type HunkRow = ((u64, usize), String, String, RwSignal<bool>);
+
 /// The hunk-by-hunk review overlay for an agent-proposed edit.
 pub fn agent_edit_review(state: AppState) -> impl IntoView {
     let title = label(move || match state.agent.edit.get() {
@@ -58,7 +62,7 @@ pub fn agent_edit_review(state: AppState) -> impl IntoView {
     });
 
     let hunks = dyn_stack(
-        move || -> Vec<(usize, String, String, RwSignal<bool>)> {
+        move || -> Vec<HunkRow> {
             match state.agent.edit.get() {
                 Some(e) => e
                     .segs
@@ -70,12 +74,12 @@ pub fn agent_edit_review(state: AppState) -> impl IntoView {
                         _ => None,
                     })
                     .enumerate()
-                    .map(|(i, (o, n, a))| (i, o, n, a))
+                    .map(|(i, (o, n, a))| ((e.id, i), o, n, a))
                     .collect(),
                 None => Vec::new(),
             }
         },
-        |(i, _, _, _)| *i,
+        |(key, _, _, _)| *key,
         move |(_, old, new, accepted)| {
             let toggle = label(move || {
                 if accepted.get() {

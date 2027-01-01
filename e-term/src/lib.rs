@@ -30,11 +30,14 @@ const SCROLLBACK_MAX: usize = 5000;
 /// (`less`'s status line, `vim`'s): light text on the dark panel.
 const DEFAULT_COLORS: (Rgb, Rgb) = ((0xab, 0xb2, 0xbf), (0x1e, 0x22, 0x27));
 
-type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+/// What is to be written to the program, in order. A thread of its own writes
+/// it: the kernel takes only so much for a program that isn't reading, and
+/// neither the UI nor the reader (which holds the screen) can wait for that.
+type Input = std::sync::mpsc::Sender<Vec<u8>>;
 
 /// Answers the program's questions about the terminal, through the PTY.
 struct Replies {
-    writer: SharedWriter,
+    input: Input,
 }
 
 impl vt100::Callbacks for Replies {
@@ -47,10 +50,7 @@ impl vt100::Callbacks for Replies {
         c: char,
     ) {
         if let Some(reply) = reply_to(screen.cursor_position(), i1, params, c) {
-            if let Ok(mut w) = self.writer.lock() {
-                let _ = w.write_all(&reply);
-                let _ = w.flush();
-            }
+            let _ = self.input.send(reply);
         }
     }
 }
@@ -161,7 +161,7 @@ pub struct Terminal {
     /// Set by the reader thread when the PTY closes (the process exited).
     exited: Arc<std::sync::atomic::AtomicBool>,
     master: Box<dyn MasterPty + Send>,
-    writer: SharedWriter,
+    input: Input,
     child: Option<Box<dyn Child + Send + Sync>>,
     parser: Arc<Mutex<vt100::Parser<Replies>>>,
 }
@@ -234,16 +234,23 @@ impl Terminal {
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader().context("clone reader")?;
-        let writer: SharedWriter = Arc::new(Mutex::new(
-            pair.master.take_writer().context("take writer")?,
-        ));
+        let mut writer = pair.master.take_writer().context("take writer")?;
+        let (input, queued) = std::sync::mpsc::channel::<Vec<u8>>();
+        // Ends with the terminal, or with the program.
+        thread::spawn(move || {
+            for bytes in queued {
+                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+        });
         let (r, c) = size(rows, cols);
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             r,
             c,
             SCROLLBACK_MAX,
             Replies {
-                writer: writer.clone(),
+                input: input.clone(),
             },
         )));
         let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -275,7 +282,7 @@ impl Terminal {
 
         Ok(Self {
             master: pair.master,
-            writer,
+            input,
             child: Some(child),
             parser,
             exited,
@@ -288,12 +295,9 @@ impl Terminal {
         self.exited.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Send bytes to the shell (keyboard input).
+    /// Send bytes to the shell (keyboard input). Returns at once.
     pub fn write(&mut self, bytes: &[u8]) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(bytes);
-            let _ = w.flush();
-        }
+        let _ = self.input.send(bytes.to_vec());
     }
 
     fn with_screen<R>(&self, f: impl FnOnce(&vt100::Screen) -> R) -> Option<R> {
@@ -648,6 +652,46 @@ mod tests {
         assert!(
             wait_for(|| unsafe { libc::kill(pid, 0) } != 0),
             "the shell {pid} is still there after the terminal closed"
+        );
+    }
+
+    /// Run `f` on a thread of its own; whether it returned within 3 seconds.
+    #[cfg(unix)]
+    fn returns(f: impl FnOnce() + Send + 'static) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok()
+    }
+
+    /// The kernel takes only so much input for a program that isn't reading;
+    /// whoever pastes more (the UI thread) must not be the one to wait.
+    #[cfg(unix)]
+    #[test]
+    fn a_large_paste_into_a_busy_program_returns_at_once() {
+        let mut term = Terminal::spawn("/bin/sh", Path::new("/"), &[], 24, 80, Box::new(|| {}))
+            .expect("a shell in a pty");
+        term.write(b"stty raw -echo; echo ready; sleep 20\n");
+        assert!(wait_for(|| term.screen_text().contains("\nready")));
+        assert!(
+            returns(move || term.paste(&"x".repeat(200_000))),
+            "the paste waited for the program to read it"
+        );
+    }
+
+    /// Nor may a program that asks without reading the answers.
+    #[cfg(unix)]
+    #[test]
+    fn unread_answers_do_not_hold_up_the_screen() {
+        let mut term = Terminal::spawn("/bin/sh", Path::new("/"), &[], 24, 80, Box::new(|| {}))
+            .expect("a shell in a pty");
+        term.write(b"stty raw -echo; i=0; while [ $i -lt 20000 ]; do printf '\\033[6n'; i=$((i+1)); done; echo asked; sleep 20\n");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert!(
+            returns(move || drop(term.screen_text())),
+            "reading the screen waited for the program to read its answers"
         );
     }
 

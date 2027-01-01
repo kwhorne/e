@@ -163,10 +163,7 @@ impl DapClient {
         if let Some(stdout) = child.stdout.take() {
             let name = program.to_string();
             thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().map_while(Result::ok) {
-                    eprintln!("[dap:{name}] {line}");
-                }
+                each_line(stdout, |line| eprintln!("[dap:{name}] {line}"));
             });
         }
 
@@ -469,16 +466,25 @@ impl Drop for DapClient {
     }
 }
 
+/// Hand each line of `reader` to `say`, to the end. One that isn't UTF-8 is
+/// shown as well as it can be: to stop reading there would close the pipe, and
+/// the next thing the program says would end it.
+fn each_line(reader: impl Read, mut say: impl FnMut(&str)) {
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        say(String::from_utf8_lossy(&line).trim_end());
+        line.clear();
+    }
+}
+
 /// Forward an adapter's stderr to our stderr — invaluable when it misbehaves
 /// (bad Node version, missing Xdebug, …).
 fn drain_stderr(child: &mut Child, program: &str) {
     if let Some(stderr) = child.stderr.take() {
         let name = program.to_string();
         thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                eprintln!("[dap:{name}] {line}");
-            }
+            each_line(stderr, |line| eprintln!("[dap:{name}] {line}"));
         });
     }
 }
@@ -662,6 +668,15 @@ pub fn frame_message(msg: &Value) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn lines_go_on_after_one_that_is_not_utf8() {
+        let mut said = Vec::new();
+        each_line(&b"one\n\xff two\r\n\nlast"[..], |l| {
+            said.push(l.to_string())
+        });
+        assert_eq!(said, ["one", "\u{fffd} two", "", "last"]);
+    }
 
     #[test]
     fn frame_and_read_roundtrip() {

@@ -85,21 +85,17 @@ impl AppState {
         }
 
         let cursor = editor.cursor.get_untracked();
-        let (min, max) = match cursor.mode.clone() {
-            CursorMode::Insert(sel) => {
-                let regions = sel.regions();
-                let min = regions.iter().map(|r| r.min()).min().unwrap_or(0);
-                let max = regions.iter().map(|r| r.max()).max().unwrap_or(0);
-                (min, max)
-            }
-            _ => {
-                let o = cursor.offset();
-                (o, o)
-            }
+        let spans: Vec<(usize, usize)> = match &cursor.mode {
+            CursorMode::Insert(sel) => sel.regions().iter().map(|r| (r.min(), r.max())).collect(),
+            _ => vec![(cursor.offset(), cursor.offset())],
         };
-
-        let first = line_of(&starts, min);
-        let last = line_of(&starts, max.min(text.len().saturating_sub(1)));
+        // The lines each caret or selection is on, not the ones between them.
+        let lines: std::collections::BTreeSet<usize> = spans
+            .iter()
+            .flat_map(|&(min, max)| {
+                line_of(&starts, min)..=line_of(&starts, max.min(text.len().saturating_sub(1)))
+            })
+            .collect();
 
         let line_end = |l: usize| -> usize {
             if l + 1 < starts.len() {
@@ -111,7 +107,7 @@ impl AppState {
 
         // Decide direction: comment unless every non-blank line is commented.
         let mut all_commented = true;
-        for l in first..=last {
+        for &l in &lines {
             let line = &text[starts[l]..line_end(l)];
             let trimmed = line.trim_start();
             if trimmed.is_empty() {
@@ -124,7 +120,7 @@ impl AppState {
         }
 
         let mut edits: Vec<(Selection, String)> = Vec::new();
-        for l in first..=last {
+        for &l in &lines {
             let ls = starts[l];
             let line = &text[ls..line_end(l)];
             let trimmed = line.trim_start();

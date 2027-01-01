@@ -33,6 +33,17 @@ pub struct FilePlan {
     /// The edits themselves, kept so confirming applies exactly what was
     /// previewed rather than re-deriving it from the display rows.
     pub edits: Vec<TextEdit>,
+    /// The text they are for (see [`text_id`]): in any other, they would land
+    /// somewhere else.
+    pub text: u64,
+}
+
+/// Something to know `text` again by.
+pub fn text_id(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
 }
 
 /// Everything a rename would do.
@@ -196,6 +207,7 @@ pub fn file_plan(path: PathBuf, old: &str, new: &str) -> FilePlan {
         path,
         sites,
         edits: vec![edit],
+        text: text_id(old),
     }
 }
 
@@ -263,6 +275,7 @@ where
                 path,
                 sites,
                 edits: es,
+                text: text_id(&text),
             });
         }
     }

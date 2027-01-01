@@ -313,6 +313,10 @@ you **Accept/Reject each hunk**, then **Apply** (or **Cancel**). The reply
 reports how many hunks were applied. Accepted changes go into the open buffer
 (so they're undoable) or are written to disk.
 
+Proposals are shown one at a time, and the reply comes when you've answered. If
+the file has changed since the proposal was made, nothing is written and the
+reply is `{"ok":false,"error":"the file has changed since; …"}`.
+
 ## Ghost marker & audit timeline
 
 - `{"method":"mark","path":"…","line":42}` (and `open`/`lsp_*`) show where the

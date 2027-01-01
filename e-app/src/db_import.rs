@@ -33,7 +33,9 @@ pub fn parse_csv_with(text: &str, delim: char) -> Vec<Vec<String>> {
             } else {
                 field.push(c);
             }
-        } else if c == '"' {
+        } else if c == '"' && field.is_empty() {
+            // Only what starts with a quote is quoted: in `5" pipe` it is a
+            // character like any other, not the start of the rest of the file.
             in_quotes = true;
         } else if c == delim {
             row.push(std::mem::take(&mut field));
@@ -346,6 +348,19 @@ mod tests {
             nullable,
             key: String::new(),
         }
+    }
+
+    #[test]
+    fn a_quote_inside_a_field_is_a_character() {
+        assert_eq!(
+            parse_csv("name,size\npipe,5\" wide\nrod,\"3\"\"\"\nlast,1\n"),
+            [
+                ["name", "size"],
+                ["pipe", "5\" wide"],
+                ["rod", "3\""],
+                ["last", "1"]
+            ]
+        );
     }
 
     #[test]

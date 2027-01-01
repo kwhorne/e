@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Colours for TOML and shell scripts.** Tables, keys and values in TOML;
+  commands, keywords, options and variables in `.sh`, `.bash` and `.zsh` files,
+  inside strings too. Both also in Markdown's code blocks; a `console` block,
+  which is mostly output, stays plain.
+
 ## [0.43.0] - 2027-01-01
 
 ### Removed

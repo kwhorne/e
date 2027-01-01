@@ -37,7 +37,7 @@ fn lang_id(language: Language) -> &'static str {
         Json => "json",
         Toml => "toml",
         Markdown => "markdown",
-        Shell => "shell",
+        Shell | Makefile => "shell",
         Yaml => "yaml",
         Env => "dotenv",
         _ => "plaintext",

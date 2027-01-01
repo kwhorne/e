@@ -234,6 +234,8 @@ fn samples() -> Vec<(Language, String)> {
             "css" => Language::Css,
             "json" => Language::Json,
             "yaml" => Language::Yaml,
+            "toml" => Language::Toml,
+            "sh" => Language::Shell,
             other => panic!("unknown sample {other}"),
         };
         out.push((lang, body.to_string()));
@@ -286,6 +288,8 @@ fn edits_from_an_empty_document() {
         Language::Python,
         Language::Json,
         Language::Yaml,
+        Language::Toml,
+        Language::Shell,
     ] {
         assert_edits_match(lang, "", 42, 200);
     }

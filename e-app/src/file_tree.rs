@@ -64,7 +64,7 @@ fn file_glyph(name: &str, is_dir: bool, expanded: bool) -> &'static str {
         Language::Html => "🌐",
         Language::Markdown => "📝",
         Language::Toml => "⚙️",
-        Language::Shell => "🐚",
+        Language::Shell | Language::Makefile => "🐚",
         _ => "📄",
     }
 }

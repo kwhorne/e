@@ -97,3 +97,46 @@ jobs:
           php artisan migrate --force
       - {name: Inline, if: "github.ref == 'x'"}
   empty: ~
+=== toml
+# The workspace.
+[workspace]
+members = ["a", "b"]
+resolver = "2"
+
+[workspace.dependencies.serde]
+version = "1.0"
+features = ["derive"] # macros
+default-features = false
+
+[profile.dev.package."*"]
+opt-level = 2
+a.b.c = 1.5
+at = 2027-01-01T10:00:00Z
+
+[[bin]]
+name = 'e'
+text = """
+two
+lines"""
+inline = { path = "x", optional = true }
+=== sh
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+verify() {
+  local got="${1:-none}"
+  if [[ "$got" != "e $VERSION" ]]; then
+    echo "error: $got" >&2
+    return 1
+  fi
+}
+for f in "$ROOT"/*.tar.gz; do
+  verify "$f" || exit 2
+done
+case "$1" in
+  --release) RELEASE=1 ;;
+  *) cat <<EOF
+usage: $0 [--release]
+EOF
+  ;;
+esac

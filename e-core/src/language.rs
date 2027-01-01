@@ -35,6 +35,8 @@ pub enum Language {
     Yaml,
     /// `.env` and its variants.
     Env,
+    /// Not coloured: the shell grammar makes a mess of its rules.
+    Makefile,
 }
 
 impl Language {
@@ -53,7 +55,7 @@ impl Language {
             }
             match name {
                 "Cargo.lock" => return Language::Toml,
-                "Makefile" => return Language::Shell,
+                "Makefile" => return Language::Makefile,
                 _ => {}
             }
         }
@@ -107,12 +109,14 @@ impl Language {
             "javascript" | "node" => Language::JavaScript,
             "typescript" => Language::TypeScript,
             "python" | "python3" => Language::Python,
-            "shell" | "console" | "shellsession" => Language::Shell,
+            "shell" => Language::Shell,
+            // What a terminal showed: prompts and output, not a script.
+            "console" | "shellsession" => Language::PlainText,
             "c++" => Language::Cpp,
             "markdown" => Language::Markdown,
             "jsonc" | "json5" => Language::Json,
             "xml" | "svg" => Language::Html,
-            "makefile" => Language::Shell,
+            "makefile" => Language::Makefile,
             "dotenv" => Language::Env,
             ext => Language::from_path(Path::new(&format!("x.{ext}"))),
         }
@@ -123,7 +127,7 @@ impl Language {
         use Language::*;
         match self {
             Rust | C | Cpp | Go | JavaScript | TypeScript | Tsx | Php | Vue | Svelte => Some("//"),
-            Python | Shell | Toml | Yaml | Env => Some("#"),
+            Python | Shell | Toml | Yaml | Env | Makefile => Some("#"),
             Sql => Some("--"),
             // Languages without a line comment (block-only or none).
             PlainText | Json | Markdown | Html | Css | Blade => None,
@@ -155,6 +159,7 @@ impl Language {
             Language::Sql => "SQL",
             Language::Yaml => "YAML",
             Language::Env => ".env",
+            Language::Makefile => "Makefile",
         }
     }
 }
@@ -174,6 +179,10 @@ mod tests {
         );
         assert_eq!(Language::from_path(Path::new("a.vue")), Language::Vue);
         assert_eq!(Language::from_path(Path::new("Cargo.lock")), Language::Toml);
+        assert_eq!(
+            Language::from_path(Path::new("Makefile")),
+            Language::Makefile
+        );
         for yaml in ["docker-compose.yml", ".github/workflows/ci.yaml"] {
             assert_eq!(Language::from_path(Path::new(yaml)), Language::Yaml);
         }

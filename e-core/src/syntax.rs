@@ -207,6 +207,18 @@ fn grammar(language: Language) -> Option<Grammar> {
             String::new(),
             String::new(),
         ),
+        Language::Toml => (
+            tree_sitter_toml_ng::LANGUAGE.into(),
+            format!("{}\n{TOML_ALSO}", tree_sitter_toml_ng::HIGHLIGHTS_QUERY),
+            String::new(),
+            String::new(),
+        ),
+        Language::Shell => (
+            tree_sitter_bash::LANGUAGE.into(),
+            format!("{}\n{SHELL_ALSO}", tree_sitter_bash::HIGHLIGHT_QUERY),
+            String::new(),
+            String::new(),
+        ),
         // Blade (Laravel/Livewire) and Vue SFCs are HTML-dominant; use the
         // HTML grammar so tags, attributes and Tailwind classes highlight.
         Language::Html | Language::Blade | Language::Vue => (
@@ -225,6 +237,30 @@ fn grammar(language: Language) -> Option<Grammar> {
     };
     Some(g)
 }
+
+/// What the TOML grammar's own query leaves out: its keys are all table names
+/// (the key inside a pair is captured as one, over the pair around it), and
+/// its `@boolean` isn't among [`NAMES`].
+const TOML_ALSO: &str = r#"
+(pair (bare_key) @property)
+(pair (quoted_key) @property)
+(pair (dotted_key (quoted_key) @property))
+(pair (dotted_key (dotted_key (_) @property)))
+(boolean) @constant.builtin
+"#;
+
+/// What Bash's own query leaves out.
+const SHELL_ALSO: &str = r#"
+["declare" "local" "readonly" "typeset" "unsetenv"] @keyword
+["||" "<<" "<<<" "&>" ">&" "=" "+=" "=~" "==" "!="] @operator
+(test_operator) @operator
+[";" ";;" "(" ")" "{" "}" "[" "]" "[[" "]]" "$(" "${"] @punctuation
+(number) @number
+(simple_expansion (variable_name) @variable)
+(expansion (variable_name) @variable)
+(special_variable_name) @variable
+(heredoc_end) @string
+"#;
 
 /// Move a query's catch-all patterns — a bare node with one capture, like
 /// `(identifier) @variable` — ahead of everything else.
@@ -1624,6 +1660,8 @@ impl SyntaxTree {
                 | Language::Json
                 | Language::Css
                 | Language::Yaml
+                | Language::Toml
+                | Language::Shell
         )
     }
 
@@ -2259,6 +2297,65 @@ mod tests {
         assert_eq!(kind_at(Language::Markdown, md, 1, "title"), Some(Property));
         assert_eq!(kind_at(Language::Markdown, md, 1, "Hi"), Some(String));
         assert_eq!(kind_at(Language::Markdown, md, 5, "a"), Some(Property));
+    }
+
+    #[test]
+    fn toml_tables_keys_and_values() {
+        use HighlightKind::*;
+        const TEXT: &str = "# crate\n[package]\nname = \"e\" # it\n[deps.serde]\nversion = \"1\"\nfeatures = [\"derive\"]\na.b.c = 3\n\"q k\" = true\nat = 2027-01-01\nx = { path = \"y\" }\n[[bin]]\n";
+        let k = |line, needle| kind_at(Language::Toml, TEXT, line, needle);
+        assert_eq!(k(0, "# crate"), Some(Comment));
+        assert_eq!(k(1, "["), Some(Punctuation));
+        assert_eq!(k(1, "package"), Some(Type));
+        assert_eq!(k(2, "name"), Some(Property));
+        assert_eq!(k(2, "="), Some(Operator));
+        assert_eq!(k(2, "\"e\""), Some(String));
+        assert_eq!(k(2, "# it"), Some(Comment));
+        assert_eq!(k(3, "serde"), Some(Type));
+        assert_eq!(k(5, "\"derive"), Some(String));
+        for part in ["a", "b", "c"] {
+            assert_eq!(k(6, part), Some(Property), "{part}");
+        }
+        assert_eq!(k(6, "3"), Some(Number));
+        assert_eq!(k(7, "\"q k"), Some(Property));
+        assert_eq!(k(7, "true"), Some(Constant));
+        assert_eq!(k(8, "2027"), Some(String));
+        assert_eq!(k(9, "path"), Some(Property));
+        assert_eq!(k(10, "bin"), Some(Type));
+    }
+
+    #[test]
+    fn shell_commands_keywords_and_variables() {
+        use HighlightKind::*;
+        const TEXT: &str = "#!/bin/sh\nset -e # stop\nNAME=\"x $USER ${HOME}\"\nif [ -f \"$1\" ]; then\n  echo 'hi' | grep i > /dev/null\nfi\nrun() { local a=1; }\nfor f in *.rs; do cat \"$f\" || exit 2; done\ncat <<EOF\ntext $NAME\nEOF\n";
+        let k = |line, needle| kind_at(Language::Shell, TEXT, line, needle);
+        assert_eq!(k(0, "#!"), Some(Comment));
+        assert_eq!(k(1, "set"), Some(Function));
+        assert_eq!(k(1, "-e"), Some(Constant));
+        assert_eq!(k(1, "# stop"), Some(Comment));
+        assert_eq!(k(2, "NAME"), Some(Property));
+        assert_eq!(k(2, "\"x"), Some(String));
+        assert_eq!(k(2, "USER"), Some(Variable));
+        assert_eq!(k(2, "HOME"), Some(Variable));
+        assert_eq!(k(3, "if"), Some(Keyword));
+        assert_eq!(k(3, "-f"), Some(Operator));
+        assert_eq!(k(3, "then"), Some(Keyword));
+        assert_eq!(k(4, "'hi'"), Some(String));
+        assert_eq!(k(4, "|"), Some(Operator));
+        assert_eq!(k(4, "grep"), Some(Function));
+        assert_eq!(k(6, "run"), Some(Function));
+        assert_eq!(k(6, "local"), Some(Keyword));
+        assert_eq!(k(7, "for"), Some(Keyword));
+        assert_eq!(k(7, "||"), Some(Operator));
+        assert_eq!(k(9, "text"), Some(String));
+        assert_eq!(k(9, "NAME"), Some(Variable));
+        // A terminal session in a README is a prompt and output, not a script.
+        let md = "```console\n$ ls -l\ntotal 3\n```\n\n```bash\nls -l\n```\n";
+        assert_eq!(
+            kind_at(Language::Markdown, md, 2, "total"),
+            Some(Punctuation)
+        );
+        assert_eq!(kind_at(Language::Markdown, md, 6, "ls"), Some(Function));
     }
 
     #[test]

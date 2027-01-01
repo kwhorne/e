@@ -44,6 +44,37 @@ jobs:
       - name: Test the vendored fork
         run: cargo test --manifest-path vendor/floem/editor-core/Cargo.toml
 
+  # The flows a person goes through, in the real app: windows, keys and all.
+  ui-flows:
+    name: UI flows (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust (rust-toolchain.toml)
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      # Some flows run PHP; Node and sqlite3 are on the image.
+      - name: Install PHP
+        run: command -v php || brew install --quiet php
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+      - name: Build
+        run: cargo test -p e-app --test ui_flows --no-run
+      - name: Run the flows
+        # One at a time: they share the keyboard focus.
+        run: cargo test -p e-app --test ui_flows -- --ignored --test-threads=1
+        env:
+          E_UI_EVIDENCE: ${{ runner.temp }}/ui-flows
+      - name: Keep the logs and screenshots of failed flows
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ui-flows-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ui-flows
+          if-no-files-found: ignore
+
   check-windows:
     name: Check (Windows)
     runs-on: windows-latest

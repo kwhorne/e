@@ -199,6 +199,18 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         let alive = matches!(self.child.try_wait(), Ok(None));
+        if let (true, Some(dir)) = (
+            std::thread::panicking(),
+            std::env::var_os("E_UI_EVIDENCE").map(PathBuf::from),
+        ) {
+            // While the window is still there to be seen.
+            let _ = std::fs::create_dir_all(&dir);
+            let shot = format!("{}.png", std::thread::current().name().unwrap_or("flow"));
+            let _ = Command::new("screencapture")
+                .arg("-x")
+                .arg(dir.join(shot))
+                .status();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         // A failed flow: what the app said, before it goes with its HOME.
@@ -216,6 +228,13 @@ impl Drop for App {
                 "e {} — its log:\n{said}",
                 if alive { "was running" } else { "had exited" }
             );
+            // On a machine nobody sits at, all of it and the screen.
+            if let Some(dir) = std::env::var_os("E_UI_EVIDENCE") {
+                let dir = PathBuf::from(dir);
+                let flow = std::thread::current().name().unwrap_or("flow").to_string();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join(format!("{flow}.log")), &log);
+            }
         }
         let _ = std::fs::remove_dir_all(&self.home);
     }

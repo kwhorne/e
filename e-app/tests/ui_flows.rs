@@ -784,6 +784,54 @@ fn an_agents_command_waits_for_the_users_answer() {
     assert_eq!(app.state()["dialog"], Value::Null);
 }
 
+/// Two proposals: the second waits its turn, and one for a file that has
+/// changed since isn't written over it.
+#[test]
+#[ignore = "opens a window; run with --ignored"]
+fn an_agents_proposals_are_answered_one_at_a_time() {
+    let app = App::launch(json!({}));
+    for (name, text) in [
+        ("one.txt", &b"Bl\xE5b\xE6r\nold\n"[..]),
+        ("two.txt", b"old\n"),
+    ] {
+        std::fs::write(app.file(name), text).unwrap();
+    }
+    let propose = |name: &str, content: &str| json!({"method": "propose_edit", "path": app.file(name), "content": content});
+    let card = |name: &'static str| {
+        move |s: &Value| {
+            let d = &s["dialog"];
+            d["kind"] == "propose_edit" && d["text"].as_str().is_some_and(|t| t.ends_with(name))
+        }
+    };
+    let (one, two) = (
+        propose("one.txt", "Blåbær\nnew\n"),
+        propose("two.txt", "new\n"),
+    );
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| app.call(one));
+        app.wait_for("the first card", card("one.txt"));
+        let second = scope.spawn(|| app.call(two));
+        std::thread::sleep(Duration::from_millis(300));
+        app.wait_for("still the first card", card("one.txt"));
+        app.call(json!({"method": "dialog", "action": "confirm"}));
+        assert_eq!(first.join().unwrap()["applied"], 1);
+        // The other line as it was, in the encoding it was.
+        let bytes = std::fs::read(app.file("one.txt")).unwrap();
+        assert_eq!(bytes, b"Bl\xE5b\xE6r\nnew\n");
+
+        app.wait_for("the second card", card("two.txt"));
+        std::fs::write(app.file("two.txt"), "mine\n").unwrap();
+        app.call(json!({"method": "dialog", "action": "confirm"}));
+        let r = second.join().unwrap();
+        assert!(r["error"].as_str().unwrap().contains("changed"), "{r}");
+        assert_eq!(
+            std::fs::read_to_string(app.file("two.txt")).unwrap(),
+            "mine\n"
+        );
+    });
+    assert_eq!(app.state()["dialog"], Value::Null);
+}
+
 #[test]
 #[ignore = "opens a window; run with --ignored"]
 fn stop_ends_a_test_run_that_hangs() {

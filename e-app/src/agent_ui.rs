@@ -58,7 +58,7 @@ pub fn agent_edit_review(state: AppState) -> impl IntoView {
     });
 
     let hunks = dyn_stack(
-        move || -> Vec<(usize, String, String, RwSignal<bool>)> {
+        move || -> Vec<((u64, usize), String, String, RwSignal<bool>)> {
             match state.agent.edit.get() {
                 Some(e) => e
                     .segs
@@ -70,12 +70,12 @@ pub fn agent_edit_review(state: AppState) -> impl IntoView {
                         _ => None,
                     })
                     .enumerate()
-                    .map(|(i, (o, n, a))| (i, o, n, a))
+                    .map(|(i, (o, n, a))| ((e.id, i), o, n, a))
                     .collect(),
                 None => Vec::new(),
             }
         },
-        |(i, _, _, _)| *i,
+        |(key, _, _, _)| *key,
         move |(_, old, new, accepted)| {
             let toggle = label(move || {
                 if accepted.get() {

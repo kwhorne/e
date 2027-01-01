@@ -671,10 +671,10 @@ impl AppState {
 
     pub fn agent_edit_cancel(&self) {
         if let Some(edit) = self.agent.edit.get_untracked() {
-            self.agent.edit.set(None);
             let _ = edit
                 .reply
                 .send(serde_json::json!({"ok": true, "applied": 0, "cancelled": true}));
+            self.agent_edit_done();
         }
     }
 

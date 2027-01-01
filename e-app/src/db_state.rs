@@ -2433,7 +2433,7 @@ impl AppState {
         let Some(c) = self.db.consent.get_untracked() else {
             return;
         };
-        self.db.consent.set(None);
+        self.db_next_consent();
         std::thread::spawn(move || {
             let resp = match e_db::query(&c.conn, &c.sql, e_db::MAX_ROWS) {
                 Ok(r) => serde_json::json!({
@@ -2450,10 +2450,15 @@ impl AppState {
         });
     }
 
+    fn db_next_consent(&self) {
+        let next = self.db.consents_waiting.try_update(|q| q.pop_front());
+        self.db.consent.set(next.flatten());
+    }
+
     /// The user rejected an agent-proposed query.
     pub fn db_consent_deny(&self) {
         if let Some(c) = self.db.consent.get_untracked() {
-            self.db.consent.set(None);
+            self.db_next_consent();
             let _ = c
                 .reply
                 .send(serde_json::json!({"ok": false, "error": "denied by user"}));

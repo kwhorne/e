@@ -467,6 +467,7 @@ impl AppState {
         let (word, new_name) = (word.to_string(), new_name.to_string());
         let name_for_request = new_name.clone();
         let app = *self;
+        let asked_at = self.buffer_versions();
 
         self.rename.busy.set(true);
         let busy = self.rename.busy;
@@ -479,6 +480,13 @@ impl AppState {
                 app.rename_textually(&word, &new_name);
                 return;
             };
+            if let Some(name) = app.changed_since(&asked_at, edit.edits.iter().map(|(u, _)| u)) {
+                Self::notify(&format!(
+                    "Nothing was renamed: {name} changed while the language server answered. \
+                     Try again."
+                ));
+                return;
+            }
             let mut plan = crate::rename_preview::plan(&word, &new_name, &edit.edits, |p| {
                 // Prefer the open buffer: renaming against a stale copy of a
                 // file the user has edited would preview one thing and write
@@ -523,6 +531,21 @@ impl AppState {
             return;
         };
         self.rename.plan.set(None);
+        // All of it or nothing: with the preview open, a file can change (an
+        // agent, a formatter, a branch switch).
+        if let Some(file) = plan.files.iter().find(|f| {
+            let now = match self.open_buffer_at(&f.path) {
+                Some(b) => Some(b.doc.text().to_string()),
+                None => std::fs::read_to_string(&f.path).ok(),
+            };
+            now.is_some_and(|t| crate::rename_preview::text_id(&t) != f.text)
+        }) {
+            let name = file.path.file_name().unwrap_or_default().to_string_lossy();
+            Self::notify(&format!(
+                "Nothing was changed: {name} is not as it was in the preview. Try again."
+            ));
+            return;
+        }
         let mut written = 0usize;
         let mut failed: Vec<String> = Vec::new();
         for file in &plan.files {

@@ -9,9 +9,11 @@ use std::sync::Arc;
 use floem::ext_event::create_ext_action;
 use floem::kurbo::Point;
 use floem::reactive::{SignalGet, SignalUpdate, SignalWith};
+use floem::views::editor::core::buffer::rope_text::RopeText;
 use floem::views::editor::core::cursor::{Cursor, CursorMode};
 use floem::views::editor::core::editor::EditType;
 use floem::views::editor::core::selection::Selection;
+use floem::views::editor::core::xi_rope::Rope;
 use floem::views::editor::text::Document;
 
 use e_core::language::Language;
@@ -26,6 +28,20 @@ use crate::{builtin_completion, framework_completion, snippets};
 /// Sentinel `buffer_id` marking the completion popup as owned by the SQL console
 /// (which is not a real editor buffer), so its accept path edits the console doc.
 pub(crate) const CONSOLE_COMP_ID: u64 = u64::MAX;
+
+/// Where `p`, a position in the text `before` a completion went in at
+/// `insert_start`, is now that what follows has moved by `delta` bytes.
+fn moved_offset(before: &Rope, p: lsp_types::Position, insert_start: usize, delta: isize) -> usize {
+    let line = (p.line as usize).min(before.last_line());
+    let start = before.offset_of_line(line);
+    // On its line, and never past the line's own end.
+    let o = (start + p.character as usize).min(before.line_end_offset(line, true));
+    if o >= insert_start {
+        (o as isize + delta).max(0) as usize
+    } else {
+        o
+    }
+}
 
 impl AppState {
     // ---- Completion & hover --------------------------------------------
@@ -795,11 +811,13 @@ impl AppState {
             ),
             None => (start, end, insert),
         };
+        // What the server's other edits count their lines in.
+        let before = buf.doc.text();
         // A server's snippet (`name(${1:arg})`): placeholders and Tab.
         if item.insert_text_format == Some(InsertTextFormat::SNIPPET) {
             let inserted = self.insert_snippet(&buf, start, end, &insert);
             let delta = inserted as isize - (end - start) as isize;
-            self.apply_completion_extras(&buf, item.clone(), start, delta);
+            self.apply_completion_extras(&buf, item.clone(), &before, start, delta);
             return true;
         }
         buf.doc.edit_single(
@@ -819,7 +837,7 @@ impl AppState {
         // Imports and the like: attached to the item, or fetched from the
         // server that offered it. Shifted past the text we just inserted.
         let delta = insert.len() as isize - (end - start) as isize;
-        self.apply_completion_extras(&buf, item.clone(), start, delta);
+        self.apply_completion_extras(&buf, item.clone(), &before, start, delta);
         true
     }
 
@@ -910,12 +928,13 @@ impl AppState {
         &self,
         buf: &Buffer,
         item: CompletionItem,
+        before: &Rope,
         insert_start: usize,
         delta: isize,
     ) {
         let (source, item) = untag_source(item);
         if let Some(extra) = item.additional_text_edits.clone().filter(|e| !e.is_empty()) {
-            self.apply_additional_edits(buf, &extra, insert_start, delta);
+            self.apply_additional_edits(buf, &extra, before, insert_start, delta);
             return;
         }
         let (Some(source), Some(uri)) = (source, buf.uri.clone()) else {
@@ -930,6 +949,7 @@ impl AppState {
         };
         let bid = buf.id;
         let app = *self;
+        let before = before.clone();
         self.spawn_bg(
             move || client.resolve_completion(&uri, &item).ok(),
             move |resolved: Option<CompletionItem>| {
@@ -940,43 +960,34 @@ impl AppState {
                     return;
                 };
                 if let Some(buf) = app.buffer_by_id(bid) {
-                    app.apply_additional_edits(&buf, &extra, insert_start, delta);
+                    app.apply_additional_edits(&buf, &extra, &before, insert_start, delta);
                 }
             },
         );
     }
 
-    /// Apply edits the server computed *before* our completion insert: anything
-    /// at or past `insert_start` has moved by `delta` bytes since. Applied
+    /// Apply edits the server computed *before* our completion insert, so in
+    /// the text `before` it: anything at or past `insert_start` has moved by
+    /// `delta` bytes since. Applied
     /// last-first so earlier offsets stay valid, and the caret is carried along
     /// (direct document edits don't move it).
     fn apply_additional_edits(
         &self,
         buf: &Buffer,
         edits: &[TextEdit],
+        before: &Rope,
         insert_start: usize,
         delta: isize,
     ) {
         let Some(editor) = buf.editor.get_untracked() else {
             return;
         };
-        let shift = |o: usize| {
-            if o >= insert_start {
-                (o as isize + delta).max(0) as usize
-            } else {
-                o
-            }
-        };
         let mut offs: Vec<(usize, usize, String)> = edits
             .iter()
             .map(|e| {
-                let s = editor.offset_of_line_col(
-                    e.range.start.line as usize,
-                    e.range.start.character as usize,
-                );
-                let t = editor
-                    .offset_of_line_col(e.range.end.line as usize, e.range.end.character as usize);
-                (shift(s), shift(t.max(s)), e.new_text.clone())
+                let at = |p: lsp_types::Position| moved_offset(before, p, insert_start, delta);
+                let s = at(e.range.start);
+                (s, at(e.range.end).max(s), e.new_text.clone())
             })
             .collect();
         let caret = editor.cursor.get_untracked().offset();
@@ -1378,5 +1389,28 @@ mod source_tag_tests {
         let (source, back) = untag_source(item.clone());
         assert_eq!(source, None);
         assert_eq!(back.data, item.data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Counted in the new text and then moved, an import below the caret was
+    /// written three characters too far along.
+    #[test]
+    fn an_edit_below_a_completion_moves_once() {
+        let before = Rope::from("useSt\n\nimport { a }\n");
+        let at =
+            |line, character| moved_offset(&before, lsp_types::Position { line, character }, 0, 3);
+        let after = "useState\n\nimport { a }\n";
+        assert_eq!(at(2, 10), after.find(" }").unwrap());
+        assert_eq!(at(9, 0), after.len());
+        let above = Rope::from("import { a }\n\nuseSt\n");
+        let p = lsp_types::Position {
+            line: 0,
+            character: 10,
+        };
+        assert_eq!(moved_offset(&above, p, 14, 3), 10);
     }
 }

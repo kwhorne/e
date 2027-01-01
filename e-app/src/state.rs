@@ -460,9 +460,15 @@ pub enum EditSeg {
     },
 }
 
+/// A proposal waiting for the one before it: its file, the new content, and
+/// where the answer goes.
+pub type ProposedEdit = (PathBuf, String, std::sync::mpsc::Sender<serde_json::Value>);
+
 /// An agent-proposed edit to a file, reviewed hunk-by-hunk before applying.
 #[derive(Clone)]
 pub struct AgentEdit {
+    /// Its own among proposals, so that the next one is drawn anew.
+    pub id: u64,
     pub path: PathBuf,
     pub segs: Vec<EditSeg>,
     pub reply: std::sync::mpsc::Sender<serde_json::Value>,
@@ -653,6 +659,8 @@ pub struct AgentPanel {
     pub mark: RwSignal<Option<(PathBuf, usize)>>,
     /// A pending edit the agent proposed, awaiting per-hunk review.
     pub edit: RwSignal<Option<AgentEdit>>,
+    /// The proposals after it: `(path, content, reply)`.
+    pub edits_waiting: RwSignal<VecDeque<ProposedEdit>>,
     /// Cascade's mode: `code` (tools on) or `ask` (answer and plan only).
     pub mode: RwSignal<String>,
     /// The working tree before the turn now running, as a tree object; its
@@ -690,6 +698,7 @@ impl AgentPanel {
             log_open: RwSignal::new(false),
             mark: RwSignal::new(None),
             edit: RwSignal::new(None),
+            edits_waiting: RwSignal::new(VecDeque::new()),
             mode: RwSignal::new(config::load_settings().cascade_mode),
             turn_before: RwSignal::new(None),
             worktree: RwSignal::new(None),
@@ -830,6 +839,8 @@ pub struct DbPanel {
     pub scroll: RwSignal<(f64, f64, u64)>,
     /// An agent-proposed query awaiting the user's consent.
     pub consent: RwSignal<Option<DbConsent>>,
+    /// The queries after it.
+    pub consents_waiting: RwSignal<VecDeque<DbConsent>>,
     /// Cached live DB schema `table -> columns`, for Eloquent completion. Behind
     /// an `Arc` so the per-keystroke readers share it instead of copying it.
     pub schema_cache: RwSignal<Arc<std::collections::HashMap<String, Vec<e_db::ColumnInfo>>>>,
@@ -915,6 +926,7 @@ impl DbPanel {
             editing_key: RwSignal::new(None),
             scroll: RwSignal::new((0.0, 0.0, 0)),
             consent: RwSignal::new(None),
+            consents_waiting: RwSignal::new(VecDeque::new()),
             schema_cache: RwSignal::new(Arc::new(std::collections::HashMap::new())),
             edit: RwSignal::new(None),
             edit_value: RwSignal::new(String::new()),
@@ -2143,6 +2155,7 @@ impl AppState {
                 by_file: RwSignal::new(HashMap::new()),
                 by_server: RwSignal::new(HashMap::new()),
                 code_actions: RwSignal::new(Vec::new()),
+                code_actions_at: RwSignal::new(HashMap::new()),
                 code_actions_open: RwSignal::new(false),
                 waiters: RwSignal::new(Vec::new()),
             },

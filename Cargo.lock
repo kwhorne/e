@@ -1315,6 +1315,7 @@ version = "0.45.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
+ "libc",
  "serde_json",
 ]
 

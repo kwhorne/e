@@ -847,6 +847,7 @@ impl AppState {
         let Some(buf) = self.active_buffer() else {
             return;
         };
+        let asked_at = self.buffer_versions();
         let clients = self.lsp_all_for_active();
         let (Some(uri), Some(editor)) = (buf.uri.clone(), buf.editor.get_untracked()) else {
             return;
@@ -1011,6 +1012,7 @@ impl AppState {
                 Self::notify("No code actions here");
                 return;
             }
+            self.problems.code_actions_at.set(asked_at);
             self.problems.code_actions.set(local);
             self.problems.code_actions_open.set(true);
             return;
@@ -1020,6 +1022,7 @@ impl AppState {
             .by_file
             .with_untracked(|m| m.get(&uri).cloned().unwrap_or_default());
         let list_sig = self.problems.code_actions;
+        let at_sig = self.problems.code_actions_at;
         let open_sig = self.problems.code_actions_open;
         self.spawn_bg(
             move || {
@@ -1042,10 +1045,36 @@ impl AppState {
                     Self::notify("No code actions here");
                     return;
                 }
+                at_sig.set(asked_at);
                 list_sig.set(list);
                 open_sig.set(true);
             },
         );
+    }
+
+    /// Every open document's version, to compare with once an answer about
+    /// them comes back (see [`changed_since`](Self::changed_since)).
+    pub(crate) fn buffer_versions(&self) -> HashMap<String, i64> {
+        self.editor.buffers.with_untracked(|bs| {
+            bs.iter()
+                .filter_map(|b| Some((b.uri.clone()?, b.lsp_version.get_untracked())))
+                .collect()
+        })
+    }
+
+    /// The name of the first of `uris` whose open document has been edited
+    /// since `versions` were taken: edits made for it then no longer fit.
+    pub(crate) fn changed_since<'a>(
+        &self,
+        versions: &HashMap<String, i64>,
+        mut uris: impl Iterator<Item = &'a String>,
+    ) -> Option<String> {
+        let now = self.buffer_versions();
+        let changed = uris.find(
+            |u| matches!((versions.get(*u), now.get(*u)), (Some(then), Some(now)) if then != now),
+        )?;
+        let path = uri_to_path(changed);
+        Some(path.file_name()?.to_string_lossy().into_owned())
     }
 
     /// Apply the chosen code action: its edits if it carries them, otherwise run
@@ -1102,6 +1131,13 @@ impl AppState {
     fn run_code_action(&self, item: e_lsp::CodeActionItem) {
         if item.edits.is_empty() && item.file_ops.is_empty() && item.command.is_none() {
             Self::notify(&format!("`{}` had nothing to apply", item.title));
+            return;
+        }
+        let asked_at = self.problems.code_actions_at.get_untracked();
+        if let Some(name) = self.changed_since(&asked_at, item.edits.iter().map(|(u, _)| u)) {
+            Self::notify(&format!(
+                "Not applied: {name} has changed since the menu was made. Open it again."
+            ));
             return;
         }
         if !item.edits.is_empty() || !item.file_ops.is_empty() {

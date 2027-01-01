@@ -179,6 +179,14 @@ impl AppState {
                 })
             })
             .or_else(|| {
+                let waiting = self.agent.edits_waiting.with_untracked(|q| q.len());
+                self.agent.edit.with_untracked(|e| {
+                    e.as_ref().map(|e| {
+                        json!({"kind": "propose_edit", "text": e.path, "waiting": waiting + 1})
+                    })
+                })
+            })
+            .or_else(|| {
                 self.ui.confirm.with_untracked(|c| {
                     c.as_ref().map(|c| {
                         json!({"kind": "confirm", "title": c.title, "detail": c.detail, "button": c.action})

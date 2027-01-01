@@ -648,31 +648,7 @@ impl AppState {
                 }
                 std::fs::rename(&from, &to)
                     .map_err(|e| format!("could not move {} ({e})", from.display()))?;
-                // Open files move with their tabs; unsaved changes go along.
-                let moved: Vec<(u64, PathBuf, Option<String>)> =
-                    self.editor.buffers.with_untracked(|bs| {
-                        bs.iter()
-                            .filter_map(|b| {
-                                let p = b.file.path.as_deref()?;
-                                let rest = p.strip_prefix(&from).ok()?;
-                                let dest = if rest.as_os_str().is_empty() {
-                                    to.clone()
-                                } else {
-                                    to.join(rest)
-                                };
-                                let unsaved =
-                                    b.dirty.get_untracked().then(|| b.doc.text().to_string());
-                                Some((b.id, dest, unsaved))
-                            })
-                            .collect()
-                    });
-                for (id, dest, unsaved) in moved {
-                    if let Some(text) = unsaved {
-                        let _ = buffer::write(&dest, &text);
-                    }
-                    self.force_close(id);
-                    self.open_path(dest);
-                }
+                self.tabs_follow_move(&from, &to);
                 Ok(true)
             }
             FileOp::Delete {
@@ -710,7 +686,39 @@ impl AppState {
         }
     }
 
-    fn open_buffer_at(&self, path: &Path) -> Option<Buffer> {
+    /// Reopen the tabs of `from`, which has just moved to `to` (a file, or a
+    /// folder with files in it), where they are now. Unsaved changes go along.
+    pub(crate) fn tabs_follow_move(&self, from: &Path, to: &Path) {
+        let moved: Vec<(u64, PathBuf, Option<String>, String)> =
+            self.editor.buffers.with_untracked(|bs| {
+                bs.iter()
+                    .filter_map(|b| {
+                        let p = b.file.path.as_deref()?;
+                        let rest = p.strip_prefix(from).ok()?;
+                        let dest = if rest.as_os_str().is_empty() {
+                            to.to_path_buf()
+                        } else {
+                            to.join(rest)
+                        };
+                        let unsaved = b.dirty.get_untracked().then(|| b.doc.text().to_string());
+                        Some((b.id, dest, unsaved, b.encoding.get_untracked()))
+                    })
+                    .collect()
+            });
+        for (id, dest, unsaved, encoding) in moved {
+            if let Some(text) = unsaved {
+                if let Err(e) = buffer::write_with_encoding(&dest, &text, &encoding) {
+                    // Keep the tab: it has the only copy.
+                    Self::notify(&format!("Could not save {} ({e:#})", dest.display()));
+                    continue;
+                }
+            }
+            self.force_close(id);
+            self.open_path(dest);
+        }
+    }
+
+    pub(crate) fn open_buffer_at(&self, path: &Path) -> Option<Buffer> {
         self.editor.buffers.with_untracked(|bs| {
             bs.iter()
                 .find(|b| b.file.path.as_deref() == Some(path))

@@ -209,7 +209,12 @@ impl AppState {
         // Rewrite both files (targeted so unrelated tokens are left alone).
         let new_class = crate::livewire::class_rename(&class_src, old, new);
         let mut ok = self.rewrite_file(&comp.class_file, new_class);
-        if let Ok(view_src) = std::fs::read_to_string(&comp.view_file) {
+        // The open tab's text, if there is one: it may have unsaved changes.
+        let view_src = match self.open_buffer_at(&comp.view_file) {
+            Some(b) => Ok(b.doc.text().to_string()),
+            None => std::fs::read_to_string(&comp.view_file),
+        };
+        if let Ok(view_src) = view_src {
             let new_view = crate::livewire::view_rename(&view_src, old, new);
             ok &= self.rewrite_file(&comp.view_file, new_view);
         }
@@ -392,6 +397,12 @@ impl AppState {
         self.rename.move_plan.set(None);
         let project = self.root.get_untracked();
         let mut failed: Vec<String> = Vec::new();
+        let (from, to) = (project.join(&plan.from), project.join(&plan.to));
+        // Before anything is rewritten to say the class is there.
+        if let Err(e) = crate::file_ops::check_free(&from, &to) {
+            Self::notify(&format!("Nothing was moved: {e}"));
+            return;
+        }
 
         for r in plan.referrers.iter() {
             let abs = project.join(&r.path);
@@ -402,14 +413,20 @@ impl AppState {
         // The moved file last: if a referrer write failed, the class is at least
         // still where every reference expects it.
         if let Some(moved) = &plan.moved {
-            let to = project.join(&plan.to);
-            if let Some(dir) = to.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if std::fs::write(&to, &moved.updated).is_err() {
-                failed.push(plan.to.display().to_string());
-            } else {
-                let _ = std::fs::remove_file(project.join(&plan.from));
+            // Moved rather than written anew and deleted: where only the case
+            // of the name changes, old and new are the same file.
+            let done = buffer::write(&from, &moved.updated)
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|()| crate::file_ops::move_path(&from, &to).map_err(|e| e.to_string()));
+            match done {
+                Err(e) => failed.push(format!("{} ({e})", plan.to.display())),
+                // The plan was made from the tab's text, unsaved changes and all.
+                Ok(()) => {
+                    if let Some(tab) = self.open_buffer_at(&from) {
+                        self.force_close(tab.id);
+                        self.open_path(to);
+                    }
+                }
             }
         }
 
@@ -548,21 +565,21 @@ impl AppState {
             let open = self.editor.buffers.with_untracked(|bs| {
                 bs.iter()
                     .find(|b| b.file.path.as_deref() == Some(from.as_path()))
-                    .map(|b| (b.id, b.doc.text().to_string()))
+                    .map(|b| (b.id, b.doc.text().to_string(), b.encoding.get_untracked()))
             });
             let moved = match &open {
-                Some((_, text)) => buffer::write(to, text)
+                Some((_, text, encoding)) => crate::file_ops::check_free(from, to)
                     .map_err(|e| e.to_string())
-                    .and_then(|_| std::fs::remove_file(from).map_err(|e| e.to_string())),
-                None => to
-                    .parent()
-                    .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|_| std::fs::rename(from, to))
-                    .map_err(|e| e.to_string()),
+                    .and_then(|()| {
+                        buffer::write_with_encoding(from, text, encoding)
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .and_then(|()| crate::file_ops::move_path(from, to).map_err(|e| e.to_string())),
+                None => crate::file_ops::move_path(from, to).map_err(|e| e.to_string()),
             };
             match (moved, open) {
                 (Err(e), _) => failed.push(format!("{} ({e})", from.display())),
-                (Ok(()), Some((id, _))) => {
+                (Ok(()), Some((id, ..))) => {
                     self.force_close(id);
                     self.open_path(to.clone());
                 }

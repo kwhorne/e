@@ -66,18 +66,22 @@ impl AppState {
                     .parent()
                     .map(|p| p.join(&name))
                     .unwrap_or_else(|| PathBuf::from(&name));
-                std::fs::rename(&base, &dst)
+                let r = crate::file_ops::move_path(&base, &dst);
+                if r.is_ok() {
+                    self.tabs_follow_move(&base, &dst);
+                }
+                r
             }
             FileOpKind::Duplicate => {
                 let dst = base
                     .parent()
                     .map(|p| p.join(&name))
                     .unwrap_or_else(|| PathBuf::from(&name));
-                copy_recursive(&base, &dst)
+                crate::file_ops::check_free(&base, &dst).and_then(|()| copy_recursive(&base, &dst))
             }
         };
         if let Err(e) = res {
-            eprintln!("e: file operation failed: {e}");
+            Self::notify(&format!("Nothing was changed: {e}"));
         }
         self.fs_rev.update(|r| *r += 1);
         if let Some(p) = open_after {

@@ -51,13 +51,68 @@ impl FileOp {
     }
 }
 
-/// A default "duplicate" name: `foo.rs` -> `foo copy.rs`.
+/// A default "duplicate" name: `foo.rs` -> `foo copy.rs`, or `foo copy 2.rs`
+/// when that is taken.
 pub fn duplicate_name(path: &Path) -> String {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("copy");
-    match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) => format!("{stem} copy.{ext}"),
-        None => format!("{stem} copy"),
+    let ext = path.extension().and_then(|e| e.to_str());
+    let name = |copy: String| match ext {
+        Some(ext) => format!("{stem} {copy}.{ext}"),
+        None => format!("{stem} {copy}"),
+    };
+    (1..1000)
+        .map(|n| match n {
+            1 => name("copy".into()),
+            n => name(format!("copy {n}")),
+        })
+        .find(|n| !is_there(&path.with_file_name(n)))
+        .unwrap_or_else(|| name("copy".into()))
+}
+
+/// Whether anything is at `path`, a dangling link included.
+fn is_there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+/// Whether `a` and `b` are one entry of one folder, spelled in two ways: on a
+/// disk that doesn't tell case apart, `User.php` and `USER.php` are.
+fn same_entry(a: &Path, b: &Path) -> bool {
+    let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let folder = |p: &Path| p.parent().and_then(|d| d.canonicalize().ok());
+    #[cfg(unix)]
+    let one_file = {
+        use std::os::unix::fs::MetadataExt;
+        match (a.symlink_metadata(), b.symlink_metadata()) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+            _ => false,
+        }
+    };
+    #[cfg(not(unix))]
+    let one_file = is_there(a) && is_there(b);
+    one_file && lower(a) == lower(b) && folder(a) == folder(b)
+}
+
+/// Refuse a `to` that something else already has, before `from` is moved or
+/// copied there.
+pub fn check_free(from: &Path, to: &Path) -> std::io::Result<()> {
+    if is_there(to) && !same_entry(from, to) {
+        let name = to.file_name().unwrap_or(to.as_os_str()).to_string_lossy();
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{name} already exists"),
+        ));
     }
+    Ok(())
+}
+
+/// Move `from` to `to`, making the folders it needs. Never over something
+/// that is there; only changing the case of a name is fine.
+pub fn move_path(from: &Path, to: &Path) -> std::io::Result<()> {
+    check_free(from, to)?;
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::rename(from, to)
 }
 
 /// Recursively copy a file or directory.
@@ -132,8 +187,60 @@ pub fn file_op_prompt(state: AppState) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use super::duplicate_name;
-    use std::path::Path;
+    use super::{check_free, duplicate_name, move_path};
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("e-fileops-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_move_never_lands_on_another_file() {
+        let dir = scratch("move");
+        let (a, b) = (dir.join("a.php"), dir.join("b.php"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        let e = move_path(&a, &b).unwrap_err();
+        assert_eq!(e.to_string(), "b.php already exists");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "b");
+        assert!(check_free(&a, &dir.join("c.php")).is_ok());
+        move_path(&a, &dir.join("new/c.php")).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("new/c.php")).unwrap(), "a");
+        // Another name for the same contents is still another file.
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(&b, dir.join("link.php")).unwrap();
+            assert!(move_path(&b, &dir.join("link.php")).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_can_change_only_its_case() {
+        let dir = scratch("case");
+        std::fs::write(dir.join("OauthToken.php"), "x").unwrap();
+        move_path(&dir.join("OauthToken.php"), &dir.join("OAuthToken.php")).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, ["OAuthToken.php"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_duplicate_gets_a_name_of_its_own() {
+        let dir = scratch("dup");
+        std::fs::write(dir.join("foo.rs"), "").unwrap();
+        std::fs::write(dir.join("foo copy.rs"), "").unwrap();
+        assert_eq!(duplicate_name(&dir.join("foo.rs")), "foo copy 2.rs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn duplicate_naming() {
         assert_eq!(duplicate_name(Path::new("/a/foo.rs")), "foo copy.rs");

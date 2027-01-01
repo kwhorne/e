@@ -23,7 +23,8 @@ the latest version, you'll see a confirmation.
 ## Notes
 
 - On macOS, an `e` installed as `e.app` is updated as a whole app: the updater
-  downloads the release's signed, notarized `e-<version>-universal.app.zip`,
+  downloads the release's signed, notarized `e-<version>-universal.app.zip`
+  (for Apple Silicon only, whatever the name: it is what older versions ask for),
   checks it against the `.sha256` published beside it, and only puts it in
   place once `codesign` confirms every file is sealed by e's Developer ID
   (team `52AT44QFCM`) and it is the version offered. The old app is moved
@@ -52,7 +53,7 @@ Releases are produced with:
 This bumps the version, moves the `Unreleased` section of `CHANGELOG.md` under a
 new dated heading, commits, tags `vX.Y.Z`, and pushes. A GitHub Actions workflow
 then builds and attaches the per-platform binaries to the release. The script
-itself builds, signs and notarizes the universal DMG on the Mac and attaches it
+itself builds, signs and notarizes the DMG on the Mac and attaches it
 along with `e-X.Y.Z-universal.app.zip`, the app the macOS updater installs. A
 release without that zip can't be installed by the updater on macOS.
 

@@ -195,7 +195,7 @@ Full user documentation also lives in [`docs/`](docs/README.md):
   [Linux build dependencies](docs/installation.md#linux-build-dependencies)
   (Wayland/X11 + Vulkan, and D-Bus for the keyring), and a Vulkan driver at runtime
 
-Pre-built releases are published for **macOS** (Apple Silicon + Intel) and
+Pre-built releases are published for **macOS** (Apple Silicon) and
 **Linux** (x86_64 + arm64) on the
 [Releases page](https://github.com/kwhorne/e/releases).
 
@@ -222,7 +222,7 @@ To produce a distributable macOS app bundle or a DMG installer:
 
 ```sh
 ./scripts/bundle-macos.sh              # e.app bundle
-./scripts/bundle-dmg.sh --universal    # e-<version>-universal.dmg
+./scripts/bundle-dmg.sh --release      # e-<version>-aarch64.dmg
 ```
 
 The DMG contains `e.app` and an `Applications` symlink — open it and drag the

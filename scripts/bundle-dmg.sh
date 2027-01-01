@@ -2,13 +2,14 @@
 #
 # Build a macOS .dmg installer for `e`.
 #
-#   ./scripts/bundle-dmg.sh             # host architecture
-#   ./scripts/bundle-dmg.sh --universal # universal (arm64 + x86_64)
+#   ./scripts/bundle-dmg.sh           # for this machine
+#   ./scripts/bundle-dmg.sh --release # for Apple Silicon, named as a release
 #
-# Produces dist/e-<version>[-arch].dmg containing e.app and an Applications
+# Produces dist/e-<version>[-aarch64].dmg containing e.app and an Applications
 # symlink, so users just drag the app into Applications. When signed with a
-# Developer ID it also produces dist/e-<version>[-arch].app.zip, the bundle the
-# in-app updater installs.
+# Developer ID it also produces an .app.zip, the bundle the in-app updater
+# installs. A release's is called dist/e-<version>-universal.app.zip, though it
+# is for Apple Silicon only: that is the name every installed e asks for.
 #
 # Code signing / notarization (optional, for distribution without Gatekeeper
 # warnings) is described in docs/installation.md. By default the app is ad-hoc
@@ -24,8 +25,12 @@ source "$(dirname "$0")/sign.sh"
 : "${NOTARY_PROFILE:=Knut Horne}"
 
 VERSION="$(grep -E '^[[:space:]]*version[[:space:]]*=[[:space:]]*"' Cargo.toml | head -1 | sed -E 's/.*"([0-9.]+)".*/\1/')"
-UNIVERSAL=0
-[[ "${1:-}" == "--universal" ]] && UNIVERSAL=1
+RELEASE=0
+case "${1:-}" in
+  "") ;;
+  --release) RELEASE=1 ;;
+  *) echo "usage: $0 [--release]" >&2; exit 1 ;;
+esac
 
 APP="dist/e.app"
 # Where cargo builds: CARGO_TARGET_DIR when set.
@@ -50,34 +55,24 @@ verify_version() {
 }
 
 # --- 1. build the binary ---------------------------------------------------
-if [[ "$UNIVERSAL" == "1" ]]; then
-  echo "==> building universal binary (arm64 + x86_64)"
-  rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null 2>&1 || true
+if [[ "$RELEASE" == "1" ]]; then
+  echo "==> building for Apple Silicon"
   cargo build --release --bin e --target aarch64-apple-darwin
-  cargo build --release --bin e --target x86_64-apple-darwin
-  mkdir -p "$TARGET_DIR/release"
-  # Each slice must be this version before it goes into the universal one
-  # (only the host's can be run, so the other is looked for by its bytes).
-  for slice in aarch64-apple-darwin x86_64-apple-darwin; do
-    if ! LC_ALL=C grep -aqF "$VERSION" "$TARGET_DIR/$slice/release/e"; then
-      echo "error: $TARGET_DIR/$slice/release/e isn't e $VERSION — a stale build?" >&2
-      exit 1
-    fi
-  done
-  lipo -create -output "$TARGET_DIR/release/e" \
-    "$TARGET_DIR/aarch64-apple-darwin/release/e" \
-    "$TARGET_DIR/x86_64-apple-darwin/release/e"
-  ARCH_SUFFIX="-universal"
+  BINARY="$TARGET_DIR/aarch64-apple-darwin/release/e"
+  DMG_SUFFIX="-aarch64"
+  ZIP_SUFFIX="-universal"
 else
   cargo build --release --bin e
-  ARCH_SUFFIX=""
+  BINARY="$TARGET_DIR/release/e"
+  DMG_SUFFIX=""
+  ZIP_SUFFIX=""
 fi
 
 # --- 2. assemble the .app bundle ------------------------------------------
 echo "==> assembling $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$TARGET_DIR/release/e" "$APP/Contents/MacOS/e"
+cp "$BINARY" "$APP/Contents/MacOS/e"
 verify_version "$APP/Contents/MacOS/e"
 cp icons/e.icns "$APP/Contents/Resources/e.icns"
 cat > "$APP/Contents/Resources/Credits.html" <<'CREDITS'
@@ -152,11 +147,9 @@ PLIST
 IDENTITY="$(detect_identity)"; IDENTITY="${IDENTITY:--}"
 sign_app "$APP" "$IDENTITY"
 
-# In CI the whole target dir (10+ GB: per-arch builds plus the universal
-# release) is dead weight once the signed app is staged under dist/ — the
-# universal binary already lives inside the app bundle. Free all of it so
-# hdiutil has room to build the DMG (the runner kept hitting "No space left on
-# device", even after only the per-arch dirs were removed).
+# In CI the whole target dir (several GB) is dead weight once the signed app is
+# staged under dist/, which has the binary in it. Free all of it so hdiutil has
+# room to build the DMG (the runner kept hitting "No space left on device").
 if [[ -n "${CI:-}" ]]; then
   echo "==> CI: freeing build caches before building the DMG"
   # The signed app is already staged under dist/, and cargo/rustup aren't needed
@@ -178,7 +171,7 @@ if [[ -n "${CI:-}" ]]; then
 fi
 
 # --- 4. build the DMG ------------------------------------------------------
-DMG="dist/e-${VERSION}${ARCH_SUFFIX}.dmg"
+DMG="dist/e-${VERSION}${DMG_SUFFIX}.dmg"
 echo "==> building $DMG"
 rm -f "$DMG"
 
@@ -230,7 +223,7 @@ fi
 # inside it (that breaks the signature). Apple's ticket for the DMG covers the
 # app too, so staple it where that works; the signature is what the updater
 # checks either way.
-APP_ZIP="dist/e-${VERSION}${ARCH_SUFFIX}.app.zip"
+APP_ZIP="dist/e-${VERSION}${ZIP_SUFFIX}.app.zip"
 if [[ "$IDENTITY" != "-" ]]; then
   xcrun stapler staple "$APP" >/dev/null 2>&1 \
     && echo "==> stapled $APP" \

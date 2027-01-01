@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **Intel Macs.** The app and the archives are for Apple Silicon only, which
+  makes the download about half the size. The DMG is now
+  `e-<version>-aarch64.dmg`.
+
 ### Added
 
 - **Colours for YAML and `.env` files.** Docker Compose, GitHub workflows and the

@@ -236,7 +236,7 @@ fn runs_here(version: &str, intel_mac: bool) -> Result<()> {
     if intel_mac {
         bail!(
             "e {version} is out, but it needs a Mac with Apple Silicon. \
-             This is the last version for Intel Macs, and it keeps working"
+             This version keeps working"
         )
     }
     Ok(())
@@ -386,7 +386,8 @@ fn private_temp_dir() -> Result<tempfile::TempDir> {
         .context("making a folder to download the update into")
 }
 
-/// The release asset holding the signed, notarized app bundle.
+/// The release asset holding the signed, notarized app bundle. It is for Apple
+/// Silicon only now, but keeps its name: versions already installed ask for it.
 #[cfg(target_os = "macos")]
 pub fn bundle_asset(version: &str) -> String {
     format!("{REPO_NAME}-{version}-universal.app.zip")

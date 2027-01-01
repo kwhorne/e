@@ -7,8 +7,9 @@ Pre-built downloads are published for each release on the
 
 ### DMG (easiest)
 
-Download **`e-<version>-universal.dmg`**, open it, and drag **e.app** into
-**Applications**. It runs on both Apple Silicon and Intel Macs.
+Download **`e-<version>-aarch64.dmg`**, open it, and drag **e.app** into
+**Applications**. It needs a Mac with Apple Silicon (M1 or
+newer).
 
 > The app is ad-hoc signed, so on first launch macOS may say it's from an
 > "unidentified developer" — right-click the app → **Open** to allow it.
@@ -17,8 +18,7 @@ Download **`e-<version>-universal.dmg`**, open it, and drag **e.app** into
 
 For a CLI install, download the archive for your platform:
 
-- **macOS — Apple Silicon (M1/M2/M3):** `e-aarch64-apple-darwin.tar.gz`
-- **macOS — Intel:** `e-x86_64-apple-darwin.tar.gz`
+- **macOS — Apple Silicon (M1 or newer):** `e-aarch64-apple-darwin.tar.gz`
 - **Linux — x86_64:** `e-x86_64-unknown-linux-gnu.tar.gz`
 - **Linux — arm64:** `e-aarch64-unknown-linux-gnu.tar.gz`
 
@@ -96,8 +96,8 @@ To produce a distributable `.app` bundle:
 ### Build a DMG installer
 
 ```sh
-./scripts/bundle-dmg.sh             # host architecture
-./scripts/bundle-dmg.sh --universal # universal (arm64 + x86_64)
+./scripts/bundle-dmg.sh           # for this machine
+./scripts/bundle-dmg.sh --release # for Apple Silicon, named as a release
 ```
 
 This produces `dist/e-<version>.dmg` containing `e.app` and an `Applications`
@@ -126,7 +126,7 @@ Then just build — it signs, notarizes with the `Knut Horne` profile (or
 `NOTARY_PROFILE`), and staples:
 
 ```sh
-./scripts/bundle-dmg.sh --universal
+./scripts/bundle-dmg.sh --release
 ```
 
 ### Releases

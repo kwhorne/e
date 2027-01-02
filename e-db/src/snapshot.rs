@@ -177,14 +177,19 @@ fn pg_restore_args(config: &DbConfig) -> Vec<String> {
 /// it was taken would otherwise stay — a migration's new table, its
 /// foreign key holding on to one the dump drops — so every one goes first,
 /// and the dump makes those it had. PostgreSQL's in the same transaction
-/// as the dump; MySQL's commit as they go (its DDL can't be rolled back),
+/// as the dump, save what belongs to an extension (PostGIS's
+/// `spatial_ref_sys`, `pg_stat_statements`): that only goes with the
+/// extension, which the dump drops and makes itself. MySQL's commit as they go (its DDL can't be rolled back),
 /// which the snapshot taken before a restore is there for.
 fn clear_first(config: &DbConfig) -> Result<String, String> {
     match engine_family(&config.engine) {
         "postgres" => Ok("DO $e_clear$ DECLARE r record; BEGIN \
              FOR r IN SELECT c.relname, c.relkind FROM pg_class c \
                JOIN pg_namespace n ON n.oid = c.relnamespace \
-              WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm', 'f') LOOP \
+              WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+                AND NOT EXISTS (SELECT 1 FROM pg_depend d \
+                  WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid \
+                    AND d.deptype = 'e') LOOP \
                EXECUTE CASE r.relkind \
                  WHEN 'v' THEN 'DROP VIEW IF EXISTS ' \
                  WHEN 'm' THEN 'DROP MATERIALIZED VIEW IF EXISTS ' \
@@ -488,6 +493,18 @@ mod tests {
         assert!(!pg_dump_args(&local)
             .iter()
             .any(|a| a.starts_with("--host") || a.starts_with("--username")));
+    }
+
+    /// PostgreSQL refuses to drop what an extension owns on its own, and
+    /// with it the whole restore (see `postgres_snapshot_restores_beside_an_extension`).
+    #[test]
+    fn what_an_extension_owns_is_left_to_the_dump() {
+        let c = DbConfig {
+            engine: "postgres".into(),
+            ..Default::default()
+        };
+        let sql = clear_first(&c).unwrap();
+        assert!(sql.contains("d.deptype = 'e'"), "{sql}");
     }
 
     #[test]

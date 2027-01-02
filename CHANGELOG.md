@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`e` no longer ends the zsh it is started from.** Started from a terminal
+  outside the app bundle (the archives, on macOS and Linux), `e` asked a login
+  shell for its `PATH`, and that shell took the terminal: the one you were
+  typing in stopped with "error on TTY read".
+- A command an agent runs that asks for a password in the terminal fails and
+  says why, where it could wait for good.
+- Restoring a PostgreSQL snapshot leaves the tables and views that belong to an
+  extension (PostGIS, `pg_stat_statements`) to the extension. PostgreSQL doesn't
+  let them be dropped on their own, which stopped the restore.
+
 ## [0.45.3] - 2027-01-01
 
 ### Fixed

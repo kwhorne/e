@@ -5484,6 +5484,54 @@ mod tests {
         }
     }
 
+    /// `--ignored`, with `E_PG_PORT` (+ `E_PG_PASSWORD`, and `pg_dump`/`psql`
+    /// on the PATH): a restore in a database with an extension that has a
+    /// view of its own, which can't be dropped alone.
+    #[test]
+    #[ignore]
+    fn postgres_snapshot_restores_beside_an_extension() {
+        let Some(port) = std::env::var("E_PG_PORT").ok() else {
+            return;
+        };
+        let cfg = |database: &str| DbConfig {
+            engine: "postgres".into(),
+            host: "127.0.0.1".into(),
+            port: port.parse().unwrap(),
+            username: "postgres".into(),
+            password: std::env::var("E_PG_PASSWORD").unwrap_or_default(),
+            database: database.into(),
+            ..Default::default()
+        };
+        let admin = connect(&cfg("postgres")).unwrap();
+        query(&admin, "DROP DATABASE IF EXISTS e_snap_test", 0).unwrap();
+        query(&admin, "CREATE DATABASE e_snap_test", 0).unwrap();
+        let conn = connect(&cfg("e_snap_test")).unwrap();
+        for sql in [
+            "CREATE EXTENSION pg_buffercache",
+            "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)",
+            "INSERT INTO t VALUES (1, 'kept')",
+        ] {
+            query(&conn, sql, 0).unwrap();
+        }
+        let root = std::env::temp_dir().join(format!("e-snap-pg-{}", std::process::id()));
+        let snap = take_snapshot(&cfg("e_snap_test"), &root).unwrap();
+        for sql in [
+            "UPDATE t SET v = 'changed'",
+            "CREATE TABLE later (t_id INT REFERENCES t (id))",
+        ] {
+            query(&conn, sql, 0).unwrap();
+        }
+        restore_snapshot(&cfg("e_snap_test"), &snap).unwrap();
+        assert_eq!(cell(&conn, "SELECT v FROM t").as_deref(), Some("kept"));
+        let later = cell(&conn, "SELECT COALESCE(to_regclass('later')::text, 'gone')");
+        assert_eq!(later.as_deref(), Some("gone"));
+        let view = cell(&conn, "SELECT to_regclass('pg_buffercache')::text");
+        assert_eq!(view.as_deref(), Some("pg_buffercache"));
+        drop(conn);
+        query(&admin, "DROP DATABASE e_snap_test WITH (FORCE)", 0).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `--ignored`, with `E_PG_PORT` (postgres, `E_DB_PASSWORD`): a Submit
     /// leaves the console's transaction alone, and a write still waiting
     /// when Cancel comes isn't run.

@@ -96,6 +96,37 @@ pub fn composer_bin_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
+/// Have `cmd` run in a session — and so a process group — of its own, without
+/// a controlling terminal.
+///
+/// Not just a group of its own: `e` started from a terminal is often in the
+/// background of it, and an interactive shell (`-ilc`) there wants the
+/// terminal for job control. zsh takes it, from under the user's own shell;
+/// others are stopped asking for it. And a command that reads a password from
+/// `/dev/tty` would wait for one nobody can type. Without a terminal the
+/// shell still reads its rc files, and such a command fails and says why —
+/// as when `e` is started from the Dock.
+#[cfg(unix)]
+pub(crate) fn own_session(cmd: &mut Command) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: setsid(2) is async-signal-safe and touches no memory. The
+    // forked child isn't a group leader, so it doesn't fail with EPERM.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Windows has no controlling terminals to keep away from.
+#[cfg(not(unix))]
+pub(crate) fn own_session(cmd: &mut Command) -> &mut Command {
+    cmd
+}
+
 /// `$PATH` as the login shell sets it up. `-ilc`: login *and* interactive, so
 /// both the profile (where Homebrew writes) and the rc file (where nvm and
 /// friends write) run. `None` when the shell fails or takes longer than
@@ -110,7 +141,7 @@ pub fn login_shell_path(timeout: Duration) -> Option<String> {
     // shell: in fish `"$PATH"` is a list joined with spaces, which read as
     // one long, missing directory and left every tool "not installed".
     let script = format!("printf %s {MARKER}; printenv PATH; printf %s {MARKER}");
-    let mut child = Command::new(&shell)
+    let mut child = own_session(&mut Command::new(&shell))
         .args(["-ilc", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -244,6 +275,83 @@ mod tests {
         );
         assert_eq!(merge_paths("", "/usr/bin"), "/usr/bin");
         assert_eq!(merge_paths(&j("/a::/b"), "/a"), j("/a:/b"));
+    }
+
+    /// Not a test of its own: the part of the one below that runs in a
+    /// terminal, as `e` started with `e &` does — in the background of it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore]
+    fn in_the_background_of_a_terminal() {
+        let Some(answer) = std::env::var_os("E_TEST_ANSWER") else {
+            return;
+        };
+        use std::os::fd::AsRawFd;
+        let tty = std::fs::File::open("/dev/tty").expect("a terminal");
+        // SAFETY: plain calls on this process and a descriptor held open.
+        let owner = || unsafe { libc::tcgetpgrp(tty.as_raw_fd()) };
+        unsafe { libc::setpgid(0, 0) };
+        let before = owner();
+        let login = login_shell_path(Duration::from_secs(10)).is_some();
+        let kept = owner() == before;
+        let asked = crate::agent_sync::run_command("read x </dev/tty; echo went on", "/");
+        let out = asked["stdout"].as_str().unwrap_or_default().trim();
+        let text = format!("{login} {kept} {} {out}", owner() == before);
+        std::fs::write(&answer, text).unwrap();
+    }
+
+    /// The shells `e` starts leave the terminal `e` was started from alone:
+    /// an interactive zsh took it over, from under the user's own shell, and
+    /// a command that asked for a password there was never done.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_leaves_the_terminal_it_was_started_from_alone() {
+        let me = std::env::current_exe().unwrap();
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let answer = std::env::temp_dir().join(format!(
+                "e-tty-{}-{}",
+                shell.replace('/', "_"),
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&answer);
+            let mut term = e_term::Terminal::spawn(
+                "/bin/sh",
+                std::path::Path::new("/"),
+                &[
+                    ("SHELL".into(), shell.into()),
+                    (
+                        "E_TEST_ANSWER".into(),
+                        answer.to_string_lossy().into_owned(),
+                    ),
+                ],
+                24,
+                80,
+                Box::new(|| {}),
+            )
+            .expect("a terminal");
+            let test = "shell_env::tests::in_the_background_of_a_terminal";
+            term.write(format!("'{}' --exact {test} --ignored\n", me.display()).as_bytes());
+            let mut said = String::new();
+            for _ in 0..200 {
+                said = std::fs::read_to_string(&answer).unwrap_or_default();
+                if !said.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = std::fs::remove_file(&answer);
+            // The login shell answered; the terminal was left alone by it
+            // and by the command; and the command went on.
+            assert_eq!(
+                said,
+                "true true true went on",
+                "{shell}: {}",
+                term.screen_text()
+            );
+        }
     }
 
     /// The login shell answers within the timeout and has a PATH.

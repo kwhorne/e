@@ -1167,7 +1167,7 @@ fn db_schema(conn: &e_db::Conn) -> Value {
 
 pub(crate) fn run_command(command: &str, cwd: &str) -> Value {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    match std::process::Command::new(shell)
+    match crate::shell_env::own_session(&mut std::process::Command::new(shell))
         .arg("-ilc")
         .arg(command)
         .current_dir(cwd)

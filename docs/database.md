@@ -267,7 +267,8 @@ The label drives the safety rails:
 
   A restore drops the tables made since the snapshot first (a migration's
   new table would otherwise stay, and on PostgreSQL its foreign keys stop
-  the dump's own drops). On MySQL that can't be rolled back, which is what
+  the dump's own drops); what belongs to a PostgreSQL extension stays with
+  the extension. On MySQL that can't be rolled back, which is what
   the snapshot taken before a restore is for. Snapshots aren't taken of a
   database behind an SSH tunnel, nor restored on a read-only (🔒)
   connection.

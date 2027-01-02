@@ -83,7 +83,7 @@ pub fn launch() {
 /// terminal, like `code .` does. When we're attached to a TTY and haven't been
 /// re-launched yet, launch ourselves detached and exit: through LaunchServices
 /// when running from the app bundle on macOS (so the window activates and gets
-/// its Dock icon), else as a new process group with stdio sent to
+/// its Dock icon), else as a session of its own with stdio sent to
 /// `~/.config/e/e.log` — where the language-server messages that used to land
 /// in the terminal now go. `e --foreground …` (or `E_FOREGROUND=1`) keeps the
 /// process attached, for reading stderr live.
@@ -165,13 +165,9 @@ fn detach_from_terminal() {
                 .map(std::process::Stdio::from)
                 .unwrap_or_else(std::process::Stdio::null),
         );
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Our own process group: the terminal's SIGHUP is for its foreground
-        // group, and that is no longer us.
-        cmd.process_group(0);
-    }
+    // Out of the terminal's session: its SIGHUP isn't for us any more, and
+    // nothing started from here can take the terminal from the shell in it.
+    crate::shell_env::own_session(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

@@ -72,28 +72,14 @@ pub fn run(command: &str, cwd: &std::path::Path) -> io::Result<Ended> {
 /// `command` through the user's shell, in a session — and so a process
 /// group — of its own, without a controlling terminal.
 ///
-/// Not just a group of its own: when `e` was started from a terminal, an
-/// interactive shell in a background group of that terminal asks for it
-/// with SIGTTIN and is stopped. Without a terminal the shell still reads its
-/// rc files (where nvm and friends put PATH), it just has no job control —
-/// as when `e` is started from the Dock. The new session's group id is the
-/// shell's pid, which is what Stop signals.
+/// Why not just a group of its own, see `shell_env::own_session`. The new
+/// session's group id is the shell's pid, which is what Stop signals.
 #[cfg(unix)]
 fn shell_command(command: &str) -> Command {
-    use std::os::unix::process::CommandExt;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     let mut cmd = Command::new(shell);
     cmd.arg(crate::shell_env::command_flags()).arg(command);
-    // SAFETY: setsid(2) is async-signal-safe and touches no memory. The
-    // forked child isn't a group leader, so it doesn't fail with EPERM.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    crate::shell_env::own_session(&mut cmd);
     cmd
 }
 
